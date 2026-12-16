@@ -21,7 +21,7 @@ from app.memory.service import MemoryService, is_question_or_command
 _APPROVAL_CMD_RE = re.compile(
     r"(?i)^(approve|reject|edit)\s+([a-f0-9]{6})(?:[:\s]+(.+))?$"
 )
-_SLASH_CMD_RE = re.compile(r"^/([a-z0-9_]+)(?:\s+(.*))?$", re.IGNORECASE)
+_SLASH_CMD_RE = re.compile(r"(?:^|\s)/([a-z0-9_]+)\b", re.IGNORECASE)
 
 _SLASH_ALIASES: dict[str, str] = {
     "tasks": "tasks_calendar",
@@ -76,6 +76,17 @@ class TiaraOrchestrator:
         self.registry = registry
         self.event_bus = event_bus
         self.settings = settings or get_settings()
+
+    def _extract_slash_diadem(self, text: str, active_diadem: str | None = None) -> tuple[str | None, str]:
+        """Detect a `/diadem` mention anywhere in the sentence (start or mid-sentence) without matching URLs."""
+        for match in _SLASH_CMD_RE.finditer(text):
+            raw_cmd = match.group(1).lower()
+            resolved = _SLASH_ALIASES.get(raw_cmd) or (raw_cmd if raw_cmd in self.registry.diadems else None)
+            if resolved:
+                stripped = (text[: match.start()] + " " + text[match.end() :]).strip()
+                stripped = re.sub(r"\s{2,}", " ", stripped)
+                return resolved, stripped
+        return active_diadem, text
 
     def _make_ctx(self, db: AsyncSession) -> DiademContext:
         return DiademContext(
@@ -211,16 +222,8 @@ class TiaraOrchestrator:
         db.add(MessageLog(channel=channel, direction="inbound", sender=self.settings.owner_name, content=cleaned))
         await db.commit()
 
-        # 0. Explicit `/slash` Diadem invocation or active Diadem workspace routing
-        slash_diadem: str | None = active_diadem
-        slash_body = cleaned
-        m_slash = _SLASH_CMD_RE.match(cleaned)
-        if m_slash:
-            raw_cmd = m_slash.group(1).lower()
-            resolved = _SLASH_ALIASES.get(raw_cmd) or (raw_cmd if raw_cmd in self.registry.diadems else None)
-            if resolved:
-                slash_diadem = resolved
-                slash_body = (m_slash.group(2) or "").strip()
+        # 0. Explicit `/slash` Diadem invocation (anywhere in sentence) or active Diadem workspace routing
+        slash_diadem, slash_body = self._extract_slash_diadem(cleaned, active_diadem)
 
         ctx = self._make_ctx(db)
 
@@ -584,16 +587,9 @@ class TiaraOrchestrator:
             yield f"data: {json.dumps({'type': 'done', **res}, ensure_ascii=False)}\n\n"
             return
 
-        # Parse optional `/diadem` prefix to scope tools WITHOUT bypassing model understanding!
-        scoped_diadem: str | None = active_diadem
-        user_prompt = cleaned
-        m_slash = _SLASH_CMD_RE.match(cleaned)
-        if m_slash:
-            raw_cmd = m_slash.group(1).lower()
-            resolved = _SLASH_ALIASES.get(raw_cmd) or (raw_cmd if raw_cmd in self.registry.diadems else None)
-            if resolved:
-                scoped_diadem = resolved
-                user_prompt = (m_slash.group(2) or "").strip() or f"Help me with {resolved}."
+        # Parse optional `/diadem` mention anywhere in the sentence without bypassing model understanding
+        scoped_diadem, extracted_prompt = self._extract_slash_diadem(cleaned, active_diadem)
+        user_prompt = extracted_prompt or (f"Help me with {scoped_diadem}." if scoped_diadem else cleaned)
 
         # Emit immediate status frame so reverse proxies & clients know SSE is alive
         yield f"data: {json.dumps({'type': 'status', 'text': f'Thinking with {scoped_diadem}…' if scoped_diadem else 'Thinking…'}, ensure_ascii=False)}\n\n"

@@ -77,7 +77,12 @@ class NotetakerDiadem(BaseDiadem):
             await ctx.db.refresh(note)
             return ToolResult(
                 ok=True,
-                data={"id": note.id, "title": note.title, "tags": note.tags},
+                data={
+                    "id": note.id,
+                    "title": note.title,
+                    "markdown_body": note.markdown_body,
+                    "tags": note.tags,
+                },
                 summary=f"Saved note '{note.title}' (tags: {', '.join(note.tags) or 'none'}).",
             )
 
