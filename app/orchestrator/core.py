@@ -1,0 +1,465 @@
+"""Core Orchestrator: routes inbound messages across Dual-Model Ollama, Memory, Policy Engine, and Diadems."""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import Settings, get_settings
+from app.db.models import ApprovalItem, Contact, MessageLog, Task
+from app.diadems.base import DiademContext
+from app.diadems.registry import DiademRegistry
+from app.events.bus import EventBus
+from app.llm.client import DualModelClient
+from app.memory.service import MemoryService
+
+_APPROVAL_CMD_RE = re.compile(
+    r"(?i)^(approve|reject|edit)\s+([a-f0-9]{6})(?:[:\s]+(.+))?$"
+)
+_SLASH_CMD_RE = re.compile(r"^/([a-z0-9_]+)(?:\s+(.*))?$", re.IGNORECASE)
+
+_SLASH_ALIASES: dict[str, str] = {
+    "tasks": "tasks_calendar",
+    "task": "tasks_calendar",
+    "tasks_calendar": "tasks_calendar",
+    "notes": "notetaker",
+    "note": "notetaker",
+    "notetaker": "notetaker",
+    "briefing": "daily_briefing",
+    "daily_briefing": "daily_briefing",
+    "whatsapp": "waha_whatsapp",
+    "waha_whatsapp": "waha_whatsapp",
+    "email": "email",
+    "sourcing": "sourcing",
+}
+
+_UI_WORKSPACES: dict[str, str] = {
+    "tasks_calendar": "Tasks & Deadlines",
+    "notetaker": "Notetaker & Vault",
+}
+
+TOOL_ROUTER_SYSTEM_PROMPT = (
+    "[MODE: tool_router]\n"
+    "You are Tiara's programmatic Orchestrator, Live Memory Learner, and 3-Tier Autonomy Policy Engine.\n"
+    "Analyze the event or command and output ONLY a single valid JSON object matching one of:\n"
+    '1. {"tool": "memory.upsert_fact", "args": {"key": str, "category": str, "fact": str, "supersedes_existing": bool}}\n'
+    '2. {"tool": "tasks_calendar.create_task", "args": {"title": str, "due_text": str, "priority": "low"|"medium"|"high", "reminders_min": list[int], "sync_gcal": bool}}\n'
+    '3. {"tool": "notetaker.save_note", "args": {"title": str, "markdown_body": str, "tags": list[str]}}\n'
+    '4. {"tool": "sourcing.research_and_save", "args": {"topic": str, "max_results": int}}\n'
+    '5. {"tool": "daily_briefing.compile_briefing", "args": {}}\n'
+    '6. {"tool": "none", "args": {"mode": "assistant", "reason": str}}'
+)
+
+ASSISTANT_SYSTEM_PROMPT = (
+    "[MODE: assistant]\n"
+    "You are Tiara, {owner_name}'s programmatic personal AI agent and chief of staff. "
+    "Provide thorough, accurate, well-structured answers grounded in [CORE_DOSSIER] and [LIVE_MEMORY_UPDATES]."
+)
+
+
+class TiaraOrchestrator:
+    def __init__(
+        self,
+        llm: DualModelClient,
+        memory: MemoryService,
+        registry: DiademRegistry,
+        event_bus: EventBus,
+        settings: Settings | None = None,
+    ) -> None:
+        self.llm = llm
+        self.memory = memory
+        self.registry = registry
+        self.event_bus = event_bus
+        self.settings = settings or get_settings()
+
+    def _make_ctx(self, db: AsyncSession) -> DiademContext:
+        return DiademContext(
+            db=db,
+            memory=self.memory,
+            llm=self.llm,
+            settings=self.settings,
+            event_bus=self.event_bus,
+        )
+
+    async def execute_approved_item(self, db: AsyncSession, item: ApprovalItem) -> dict[str, Any]:
+        diadem = self.registry.diadems.get(item.diadem_name)
+        if diadem is None:
+            return {"ok": False, "error": f"Diadem {item.diadem_name!r} not registered."}
+        res = await diadem.execute_tool(item.tool_name, item.tool_args or {}, self._make_ctx(db))
+        return res.__dict__
+
+    async def _handle_task_workspace_command(
+        self, db: AsyncSession, instruction: str, ctx: DiademContext
+    ) -> tuple[dict[str, Any], str]:
+        """Deterministic offline-first Task Manager interpreter (works with or without Ollama)."""
+        text = instruction.strip()
+        low = text.lower()
+        tasks = (await db.execute(select(Task).order_by(Task.due_at.asc()))).scalars().all()
+
+        def find_task(query: str) -> Task | None:
+            q_toks = [t for t in re.findall(r"[a-z0-9]{2,}", query.lower()) if t not in {"the", "task", "to", "for", "done", "complete", "mark", "delete", "remove", "move", "reschedule", "priority", "high", "medium", "low", "as"}]
+            best: tuple[int, Task | None] = (0, None)
+            for t in tasks:
+                tl = t.title.lower()
+                score = sum(1 for tok in q_toks if tok in tl)
+                if score > best[0]:
+                    best = (score, t)
+            return best[1]
+
+        # 1. List / summary
+        if not text or low in ("list", "show", "show tasks", "what's due", "whats due", "status"):
+            pending = [t for t in tasks if t.status == "pending"]
+            if not pending:
+                return (
+                    {"status": "executed", "tool": "tasks_calendar.list_tasks"},
+                    "Your task slate is completely clear right now.",
+                )
+            lines = [f"- **{t.title}** (`{t.priority}`)" for t in pending[:8]]
+            return (
+                {"status": "executed", "tool": "tasks_calendar.list_tasks"},
+                f"You have **{len(pending)}** pending task(s):\n" + "\n".join(lines),
+            )
+
+        # 2. Mark complete / done
+        if re.search(r"\b(mark|complete|finish|check off|done)\b", low) and not low.startswith(("add ", "create ", "new ")):
+            target = find_task(text)
+            if target is not None:
+                res = await self.registry.execute_with_policy(
+                    full_tool_name="tasks_calendar.complete_task",
+                    args={"task_id": target.id},
+                    ctx=ctx,
+                    is_owner_initiated=True,
+                )
+                return res, f"Marked **{target.title}** as done."
+
+        # 3. Delete / remove
+        if re.search(r"\b(delete|remove)\b", low):
+            target = find_task(text)
+            if target is not None:
+                diadem = self.registry.diadems["tasks_calendar"]
+                dres = await diadem.execute_tool("delete_task", {"task_id": target.id}, ctx)
+                return {"status": "executed", "result": dres.__dict__}, f"Deleted **{target.title}**."
+
+        # 4. Reschedule / reprioritize existing task
+        if re.search(r"\b(move|reschedule|push|set priority|make .* (high|medium|low))\b", low):
+            target = find_task(text)
+            if target is not None:
+                upd_args: dict[str, Any] = {"task_id": target.id}
+                for p in ("high", "medium", "low"):
+                    if re.search(rf"\b{p}\b", low):
+                        upd_args["priority"] = p
+                        break
+                m_due = re.search(
+                    r"\b(today|tonight|tomorrow|next week|monday|tuesday|wednesday|thursday|friday|saturday|sunday|in \d+ \w+)(?:\s+\d{1,2}(?::\d{2})?\s*(?:am|pm))?",
+                    low,
+                )
+                if m_due:
+                    upd_args["due_text"] = m_due.group(0)
+                res = await self.registry.execute_with_policy(
+                    full_tool_name="tasks_calendar.update_task",
+                    args=upd_args,
+                    ctx=ctx,
+                    is_owner_initiated=True,
+                )
+                changes = ", ".join(f"{k}={v}" for k, v in upd_args.items() if k != "task_id")
+                return res, f"Updated **{target.title}** ({changes})."
+
+        # 5. Default: create a new task with extracted priority & natural due date
+        priority = "medium"
+        for p in ("high", "low", "medium"):
+            if re.search(rf"\b{p}(?:\s+priority)?\b", low):
+                priority = p
+                break
+        due_text: str | None = None
+        m_due = re.search(
+            r"\b(today|tonight|tomorrow|next week|monday|tuesday|wednesday|thursday|friday|saturday|sunday|in \d+ \w+)(?:\s+(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm))?",
+            low,
+        )
+        if m_due:
+            due_text = m_due.group(0)
+
+        clean_title = re.sub(r"(?i)^(add|create|new|remind me to|remind me|schedule)\s+", "", text).strip()
+        clean_title = re.sub(r"(?i)\b(high|medium|low)\s+priority\b", "", clean_title).strip()
+        if due_text:
+            clean_title = re.sub(re.escape(due_text), "", clean_title, flags=re.IGNORECASE).strip(" ,.-")
+        clean_title = clean_title or text
+
+        res = await self.registry.execute_with_policy(
+            full_tool_name="tasks_calendar.create_task",
+            args={"title": clean_title, "due_text": due_text, "priority": priority},
+            ctx=ctx,
+            is_owner_initiated=True,
+        )
+        due_note = f" · due {due_text}" if due_text else ""
+        return res, f"Added **{clean_title}** (`{priority}`{due_note}) to your Tasks."
+
+    async def handle_owner_message(
+        self,
+        db: AsyncSession,
+        text: str,
+        channel: str = "api",
+        history: list[dict[str, str]] | None = None,
+        active_diadem: str | None = None,
+    ) -> dict[str, Any]:
+        """Handle a direct message, `/slash` Diadem command, or Diadem Workspace instruction from Tobi."""
+        cleaned = text.strip()
+        db.add(MessageLog(channel=channel, direction="inbound", sender=self.settings.owner_name, content=cleaned))
+        await db.commit()
+
+        # 0. Explicit `/slash` Diadem invocation or active Diadem workspace routing
+        slash_diadem: str | None = active_diadem
+        slash_body = cleaned
+        m_slash = _SLASH_CMD_RE.match(cleaned)
+        if m_slash:
+            raw_cmd = m_slash.group(1).lower()
+            resolved = _SLASH_ALIASES.get(raw_cmd) or (raw_cmd if raw_cmd in self.registry.diadems else None)
+            if resolved:
+                slash_diadem = resolved
+                slash_body = (m_slash.group(2) or "").strip()
+
+        ctx = self._make_ctx(db)
+
+        if slash_diadem == "tasks_calendar":
+            tool_result, reply = await self._handle_task_workspace_command(db, slash_body, ctx)
+            db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=reply))
+            await db.commit()
+            return {
+                "reply": reply,
+                "learned_fact_key": None,
+                "tool_result": tool_result,
+                "diadem_action": {
+                    "diadem": "tasks_calendar",
+                    "title": _UI_WORKSPACES["tasks_calendar"],
+                    "summary": reply.replace("**", ""),
+                    "workspace_id": "tasks_calendar",
+                },
+            }
+
+        if slash_diadem == "notetaker" and slash_body:
+            parts = slash_body.split(":", 1)
+            title = parts[0].strip() if len(parts) == 2 else slash_body[:60]
+            body = parts[1].strip() if len(parts) == 2 else slash_body
+            tool_result = await self.registry.execute_with_policy(
+                full_tool_name="notetaker.save_note",
+                args={"title": title, "markdown_body": body, "tags": ["capture"]},
+                ctx=ctx,
+                is_owner_initiated=True,
+            )
+            reply = f"Saved note **{title}** to your Vault."
+            db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=reply))
+            await db.commit()
+            return {
+                "reply": reply,
+                "learned_fact_key": None,
+                "tool_result": tool_result,
+                "diadem_action": {
+                    "diadem": "notetaker",
+                    "title": _UI_WORKSPACES["notetaker"],
+                    "summary": f"Saved '{title}'",
+                    "workspace_id": "notetaker",
+                },
+            }
+
+        if slash_diadem == "daily_briefing":
+            tool_result = await self.registry.execute_with_policy(
+                full_tool_name="daily_briefing.compile_briefing",
+                args={},
+                ctx=ctx,
+                is_owner_initiated=True,
+            )
+            res_data = (tool_result.get("result") or {}).get("data") or {}
+            reply = str(res_data.get("briefing_markdown") or "Compiled your daily briefing.")
+            db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=reply))
+            await db.commit()
+            return {"reply": reply, "learned_fact_key": None, "tool_result": tool_result}
+
+        # 1. Fast-path WhatsApp/Chat approval command (`approve A1B2C3`, `reject A1B2C3`, `edit A1B2C3: new text`)
+        cmd_match = _APPROVAL_CMD_RE.match(cleaned)
+        if cmd_match:
+            verb = cmd_match.group(1).lower()
+            code = cmd_match.group(2).upper()
+            edited = cmd_match.group(3)
+            action = "reject" if verb == "reject" else "approve"
+            try:
+                item, exec_res, dpo = await self.registry.policy.resolve_approval(
+                    db=db,
+                    id_or_code=code,
+                    action=action,
+                    edited_text=edited if verb == "edit" else None,
+                    execute_callback=lambda ap: self.execute_approved_item(db, ap),
+                )
+                msg = f"Approval {item.short_code} -> {item.status}."
+                if dpo is not None:
+                    msg += " (Logged your edit as a DPO preference pair!)"
+                return {"reply": msg, "approval": item.short_code, "execution": exec_res, "dpo_logged": dpo is not None}
+            except (LookupError, ValueError) as exc:
+                return {"reply": str(exc), "tool_result": None}
+
+        # 2. Route through `tiara-agent` [MODE: tool_router]
+        tool_result: dict[str, Any] | None = None
+        learned_fact_key: str | None = None
+        acted_diadem: str | None = None
+
+        try:
+            router_raw = await self.llm.chat(
+                messages=[
+                    {"role": "system", "content": TOOL_ROUTER_SYSTEM_PROMPT},
+                    {"role": "user", "content": f"[SENDER: owner_tobi]\nMessage: {cleaned}"},
+                ],
+                role="agent",
+                temperature=0.1,
+                max_tokens=220,
+                json_mode=True,
+            )
+            parsed = json.loads(router_raw)
+            tool_name = str(parsed.get("tool", "none"))
+            tool_args = parsed.get("args", {}) if isinstance(parsed.get("args"), dict) else {}
+
+            if tool_name == "memory.upsert_fact":
+                fact_row = await self.memory.upsert_fact(
+                    db=db,
+                    topic_key=str(tool_args.get("key", "custom.note")),
+                    category=str(tool_args.get("category", "personal")),
+                    content=str(tool_args.get("fact", "")),
+                    source="owner_message",
+                    source_message=cleaned,
+                )
+                if fact_row is not None:
+                    learned_fact_key = fact_row.topic_key
+                    tool_result = {"status": "executed", "tool": "memory.upsert_fact", "key": fact_row.topic_key, "fact": fact_row.content}
+            elif tool_name != "none" and "." in tool_name:
+                acted_diadem = tool_name.split(".", 1)[0]
+                tool_result = await self.registry.execute_with_policy(
+                    full_tool_name=tool_name,
+                    args=tool_args,
+                    ctx=ctx,
+                    draft_text=str(tool_args.get("body") or tool_args.get("text") or ""),
+                    context_messages=[{"role": "user", "content": cleaned}],
+                    is_owner_initiated=True,
+                )
+        except Exception:
+            tool_result = None
+
+        # 3. Compose grounded reply via `tiara-agent` (with graceful fallback when Ollama is offline)
+        mem_block = await self.memory.build_context_block(db, query=cleaned)
+        sys_prompt = ASSISTANT_SYSTEM_PROMPT.format(owner_name=self.settings.owner_name)
+        if mem_block:
+            sys_prompt += "\n" + mem_block
+        if tool_result is not None:
+            sys_prompt += f"\n[TOOL_EXECUTION_RESULT]\n{json.dumps(tool_result, ensure_ascii=False)}"
+
+        messages = [{"role": "system", "content": sys_prompt}]
+        if history:
+            messages.extend(history[-6:])
+        messages.append({"role": "user", "content": cleaned})
+
+        try:
+            reply = await self.llm.chat(messages=messages, role="agent", temperature=0.35, max_tokens=512)
+        except Exception:
+            # Local preview / Ollama-offline fallback: still run native Diadems & memory!
+            lower = cleaned.lower()
+            if tool_result is None and "briefing" in lower and "daily_briefing" in self.registry.diadems:
+                tool_result = await self.registry.execute_with_policy(
+                    full_tool_name="daily_briefing.compile_briefing",
+                    args={},
+                    ctx=ctx,
+                    is_owner_initiated=True,
+                )
+            elif tool_result is None and lower.startswith(("remind me", "add task", "todo")):
+                acted_diadem = "tasks_calendar"
+                tool_result, _ = await self._handle_task_workspace_command(db, cleaned, ctx)
+            elif tool_result is None and lower.startswith(("btw ", "remember that ", "note that ")):
+                fact_row = await self.memory.upsert_fact(
+                    db=db,
+                    topic_key="personal.update",
+                    category="personal",
+                    content=cleaned,
+                    source="owner_message",
+                    source_message=cleaned,
+                )
+                if fact_row is not None:
+                    learned_fact_key = fact_row.topic_key
+                    tool_result = {"status": "executed", "tool": "memory.upsert_fact", "key": fact_row.topic_key}
+
+            if tool_result and isinstance(tool_result.get("result"), dict):
+                res_data = tool_result["result"].get("data") or {}
+                if isinstance(res_data, dict) and res_data.get("briefing_markdown"):
+                    reply = str(res_data["briefing_markdown"])
+                elif tool_result["result"].get("summary"):
+                    reply = str(tool_result["result"]["summary"])
+                else:
+                    reply = "Done — executed locally via Diadem."
+            elif learned_fact_key:
+                reply = f"Got it — saved to memory under `{learned_fact_key}`."
+            else:
+                reply = (
+                    "**Local Preview Mode** — Ollama (`tiara-agent` / `tobi-voice`) isn't running on this machine yet.\n\n"
+                    "Native Diadems (`morning briefing`, `remind me to ...`, `btw ...`) and the **Diadem Studio** are live right now; "
+                    "full conversational replies will activate once your v4 GGUF is loaded into Ollama."
+                )
+
+        db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=reply))
+        await db.commit()
+
+        diadem_action = None
+        if acted_diadem in _UI_WORKSPACES:
+            diadem_action = {
+                "diadem": acted_diadem,
+                "title": _UI_WORKSPACES[acted_diadem],
+                "summary": reply.splitlines()[0][:90],
+                "workspace_id": acted_diadem,
+            }
+
+        return {
+            "reply": reply,
+            "learned_fact_key": learned_fact_key,
+            "tool_result": tool_result,
+            "diadem_action": diadem_action,
+        }
+
+    async def handle_external_contact_message(
+        self,
+        db: AsyncSession,
+        sender_phone: str,
+        sender_name: str,
+        text: str,
+        channel: str = "waha_personal",
+    ) -> dict[str, Any]:
+        """Handle an inbound external message (personal WhatsApp): draft in `tobi-voice` & apply 3-Tier Policy."""
+        res = await db.execute(select(Contact).where(Contact.phone_e164 == sender_phone))
+        contact = res.scalar_one_or_none()
+        if contact is None:
+            contact = Contact(name=sender_name, phone_e164=sender_phone, relationship_tier="casual", allowlisted=False)
+            db.add(contact)
+            await db.commit()
+            await db.refresh(contact)
+
+        db.add(MessageLog(contact_id=contact.id, channel=channel, direction="inbound", sender=contact.name, content=text))
+        await db.commit()
+
+        mem_block = await self.memory.build_context_block(db, query=text, contact_id=contact.id)
+        proxy_sys = (
+            f"[MODE: proxy] [RELATIONSHIP: {contact.relationship_tier}] [PLATFORM: whatsapp] "
+            f"[CHAT_TYPE: dm] [CONTACT: {contact.name}]\n"
+            f"Reply directly as {self.settings.owner_name} in your natural voice, cadence, slang, and message rhythm. "
+            "Never claim to be an AI assistant.\n"
+            + mem_block
+        )
+        prompt_msgs = [{"role": "system", "content": proxy_sys}, {"role": "user", "content": text}]
+        draft_reply = await self.llm.chat(messages=prompt_msgs, role="voice", temperature=0.45, max_tokens=200)
+
+        outcome = await self.registry.execute_with_policy(
+            full_tool_name="waha_whatsapp.send_personal_reply",
+            args={"chat_id": sender_phone, "text": draft_reply},
+            ctx=self._make_ctx(db),
+            draft_text=draft_reply,
+            context_messages=prompt_msgs,
+            confidence=0.88,
+            contact=contact,
+            is_owner_initiated=False,
+        )
+        return {"contact": contact.name, "draft_reply": draft_reply, "policy_outcome": outcome}

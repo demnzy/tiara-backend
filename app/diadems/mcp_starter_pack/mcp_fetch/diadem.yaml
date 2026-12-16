@@ -1,0 +1,11 @@
+name: mcp_fetch
+version: "1.0.0"
+type: mcp
+description: "Official free MCP Fetch server for pulling clean web pages & documentation."
+enabled_by_default: false
+mcp:
+  transport: stdio
+  command: uvx
+  args: ["mcp-server-fetch"]
+policy:
+  default_tier: auto_act

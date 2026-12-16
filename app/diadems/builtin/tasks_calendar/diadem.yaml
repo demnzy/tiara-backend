@@ -1,0 +1,17 @@
+name: tasks_calendar
+version: "1.0.0"
+type: python
+entrypoint: "app.diadems.builtin.tasks_calendar.plugin:TasksCalendarDiadem"
+description: "Voice or text to structured tasks, deadlines, recurring rules, optional Google Calendar sync, and timed WAHA WhatsApp reminders."
+enabled_by_default: true
+tools:
+  create_task:
+    default_tier: auto_act
+  update_task:
+    default_tier: auto_act
+  list_tasks:
+    default_tier: auto_act
+  complete_task:
+    default_tier: auto_act
+  delete_task:
+    default_tier: draft_approve

@@ -1,0 +1,16 @@
+name: mcp_filesystem
+version: "1.0.0"
+type: mcp
+description: "Official free MCP Filesystem server scoped strictly to a sandboxed notes/workspace directory."
+enabled_by_default: false
+mcp:
+  transport: stdio
+  command: npx
+  args: ["-y", "@modelcontextprotocol/server-filesystem", "/data/tiara_files"]
+policy:
+  default_tier: draft_approve
+  tool_overrides:
+    read_file: auto_act
+    list_directory: auto_act
+    search_files: auto_act
+    write_file: draft_approve

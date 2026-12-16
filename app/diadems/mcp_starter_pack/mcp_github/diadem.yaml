@@ -1,0 +1,19 @@
+name: mcp_github
+version: "1.0.0"
+type: mcp
+description: "Plug-and-play GitHub MCP server for reading repos, issues, and PRs (write actions approval-gated)."
+enabled_by_default: false
+mcp:
+  transport: stdio
+  command: npx
+  args: ["-y", "@modelcontextprotocol/server-github"]
+  env_passthrough: ["GITHUB_PERSONAL_ACCESS_TOKEN"]
+policy:
+  default_tier: draft_approve
+  tool_overrides:
+    get_file_contents: auto_act
+    search_repositories: auto_act
+    list_issues: auto_act
+    get_issue: auto_act
+    create_issue: draft_approve
+    push_files: escalate

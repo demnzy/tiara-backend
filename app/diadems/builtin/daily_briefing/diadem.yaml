@@ -1,0 +1,9 @@
+name: daily_briefing
+version: "1.0.0"
+type: python
+entrypoint: "app.diadems.builtin.daily_briefing.plugin:DailyBriefingDiadem"
+description: "Morning Chief-of-Staff briefing compiling due tasks, pending Tier 2/3 approvals, and recent notes."
+enabled_by_default: true
+tools:
+  compile_briefing:
+    default_tier: auto_act

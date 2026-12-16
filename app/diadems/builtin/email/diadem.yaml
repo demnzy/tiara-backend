@@ -1,0 +1,11 @@
+name: email
+version: "1.0.0"
+type: python
+entrypoint: "app.diadems.builtin.email.plugin:EmailDiadem"
+description: "100% free IMAP/SMTP email triage, urgent thread summaries, and approval-gated voice-matched reply drafts."
+enabled_by_default: true
+tools:
+  list_unread:
+    default_tier: auto_act
+  send_email:
+    default_tier: draft_approve

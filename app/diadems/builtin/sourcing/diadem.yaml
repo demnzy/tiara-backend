@@ -1,0 +1,13 @@
+name: sourcing
+version: "1.0.0"
+type: python
+entrypoint: "app.diadems.builtin.sourcing.plugin:SourcingDiadem"
+description: "100% free web sourcing & research via DuckDuckGo + clean page extraction, returning cited comparison briefs and optional saved notes."
+enabled_by_default: true
+tools:
+  web_search:
+    default_tier: auto_act
+  fetch_page_markdown:
+    default_tier: auto_act
+  research_and_save:
+    default_tier: auto_act

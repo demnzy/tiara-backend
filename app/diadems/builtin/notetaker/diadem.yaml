@@ -1,0 +1,15 @@
+name: notetaker
+version: "1.0.0"
+type: python
+entrypoint: "app.diadems.builtin.notetaker.plugin:NotetakerDiadem"
+description: "Smart Second Brain: saves voice notes, WhatsApp forwards, links, or text as pgvector-embedded Markdown notes with semantic search."
+enabled_by_default: true
+tools:
+  save_note:
+    default_tier: auto_act
+  search_notes:
+    default_tier: auto_act
+  list_notes:
+    default_tier: auto_act
+  delete_note:
+    default_tier: draft_approve

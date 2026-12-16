@@ -1,0 +1,132 @@
+"""Multi-endpoint WAHA Core (NOWEB) WhatsApp Diadem with typing delays & rate-limit guardrails."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from typing import Any
+
+import httpx
+
+from app.diadems.base import BaseDiadem, DiademContext, ToolResult, ToolSpec
+
+
+class WAHAWhatsAppDiadem(BaseDiadem):
+    """Talks to one or more free WAHA Core containers (`tiara` active first; `personal` env-togglable)."""
+
+    def __init__(self, manifest: dict[str, Any] | None = None) -> None:
+        super().__init__(manifest=manifest)
+        self._personal_sent_timestamps: list[float] = []
+
+    def _resolve_endpoint(self, endpoint: str, settings: Any) -> tuple[str, str, str]:
+        if endpoint == "personal":
+            if not settings.waha_personal_enabled or not settings.waha_personal_url:
+                raise RuntimeError("Personal WAHA endpoint is disabled. Set WAHA_PERSONAL_ENABLED=true and WAHA_PERSONAL_URL.")
+            return settings.waha_personal_url.rstrip("/"), settings.waha_personal_api_key, settings.waha_personal_session
+        return settings.waha_tiara_url.rstrip("/"), settings.waha_tiara_api_key, settings.waha_tiara_session
+
+    def _check_personal_rate_limit(self, max_per_hour: int) -> bool:
+        now = time.monotonic()
+        self._personal_sent_timestamps = [t for t in self._personal_sent_timestamps if (now - t) < 3600]
+        return len(self._personal_sent_timestamps) < max_per_hour
+
+    async def get_tools(self) -> list[ToolSpec]:
+        return [
+            ToolSpec(
+                diadem_name=self.name,
+                name="send_owner_message",
+                description="Send a proactive WhatsApp message, reminder, or approval alert from Tiara's number to Tobi.",
+                input_schema={"type": "object", "properties": {"chat_id": {"type": "string"}, "text": {"type": "string"}}, "required": ["text"]},
+                default_tier=self.get_tool_default_tier("send_owner_message"),
+            ),
+            ToolSpec(
+                diadem_name=self.name,
+                name="send_personal_reply",
+                description="Send a reply as Tobi via the optional personal WAHA endpoint (typing delay + rate-limited).",
+                input_schema={"type": "object", "properties": {"chat_id": {"type": "string"}, "text": {"type": "string"}}, "required": ["chat_id", "text"]},
+                default_tier=self.get_tool_default_tier("send_personal_reply"),
+            ),
+            ToolSpec(
+                diadem_name=self.name,
+                name="get_session_status",
+                description="Check WAHA session connection status ('tiara' or 'personal').",
+                input_schema={"type": "object", "properties": {"endpoint": {"type": "string"}}},
+                default_tier=self.get_tool_default_tier("get_session_status"),
+            ),
+        ]
+
+    async def _send_waha_text(
+        self,
+        endpoint: str,
+        chat_id: str,
+        text: str,
+        ctx: DiademContext,
+        simulate_typing: bool = False,
+    ) -> ToolResult:
+        base_url, api_key, session = self._resolve_endpoint(endpoint, ctx.settings)
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["X-Api-Key"] = api_key
+
+        if not chat_id.endswith("@c.us") and not chat_id.endswith("@g.us"):
+            digits = "".join(ch for ch in chat_id if ch.isdigit())
+            chat_id = f"{digits}@c.us"
+
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            if simulate_typing:
+                # Human-like typing indicator & proportional delay for personal WhatsApp safety
+                try:
+                    await client.post(
+                        f"{base_url}/api/startTyping",
+                        json={"session": session, "chatId": chat_id},
+                        headers=headers,
+                    )
+                    delay = min(6.0, max(1.5, len(text) * 0.04))
+                    await asyncio.sleep(delay)
+                    await client.post(
+                        f"{base_url}/api/stopTyping",
+                        json={"session": session, "chatId": chat_id},
+                        headers=headers,
+                    )
+                except Exception:
+                    pass
+
+            resp = await client.post(
+                f"{base_url}/api/sendText",
+                json={"session": session, "chatId": chat_id, "text": text},
+                headers=headers,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        return ToolResult(ok=True, data={"endpoint": endpoint, "chat_id": chat_id, "response": data}, summary=f"Sent via {endpoint} WAHA.")
+
+    async def execute_tool(
+        self, tool_name: str, args: dict[str, Any], ctx: DiademContext
+    ) -> ToolResult:
+        if tool_name == "send_owner_message":
+            chat_id = str(args.get("chat_id") or ctx.settings.owner_phone_e164)
+            text = str(args.get("text", "")).strip()
+            if not chat_id or not text:
+                return ToolResult(ok=False, error="Both `chat_id` (or OWNER_PHONE_E164) and `text` are required.")
+            return await self._send_waha_text("tiara", chat_id, text, ctx, simulate_typing=False)
+
+        if tool_name == "send_personal_reply":
+            if not self._check_personal_rate_limit(ctx.settings.waha_personal_max_replies_per_hour):
+                return ToolResult(ok=False, error="Personal WAHA hourly rate limit reached.")
+            chat_id = str(args.get("chat_id", ""))
+            text = str(args.get("text", "")).strip()
+            res = await self._send_waha_text("personal", chat_id, text, ctx, simulate_typing=True)
+            if res.ok:
+                self._personal_sent_timestamps.append(time.monotonic())
+            return res
+
+        if tool_name == "get_session_status":
+            endpoint = str(args.get("endpoint", "tiara"))
+            base_url, api_key, session = self._resolve_endpoint(endpoint, ctx.settings)
+            headers = {"X-Api-Key": api_key} if api_key else {}
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.get(f"{base_url}/api/sessions/{session}", headers=headers)
+                resp.raise_for_status()
+                return ToolResult(ok=True, data=resp.json(), summary=f"WAHA {endpoint} session status retrieved.")
+
+        return ToolResult(ok=False, error=f"Unknown tool {tool_name!r}")

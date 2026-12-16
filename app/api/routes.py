@@ -1,0 +1,545 @@
+"""Versioned UI-agnostic REST & WebSocket API routes (`/v1/*`)."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from fastapi import APIRouter, Depends, File, Header, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect, status
+from fastapi.responses import PlainTextResponse
+from pydantic import BaseModel
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.auth.security import (
+    create_token_pair,
+    require_owner,
+    verify_owner_credentials,
+    verify_token,
+    verify_waha_hmac,
+)
+from app.config import Settings, get_settings
+from app.db.models import ApprovalItem, Contact, DPOFeedbackPair, Fact, Note, Task
+from app.db.session import get_db
+
+router = APIRouter(prefix="/v1")
+
+
+# --- Pydantic Schemas ---
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: str
+
+
+class ChatRequest(BaseModel):
+    message: str
+    channel: str = "api"
+    history: list[dict[str, str]] = []
+    active_diadem: str | None = None
+
+
+class ApprovalResolveRequest(BaseModel):
+    action: str  # approve | reject
+    edited_text: str | None = None
+
+
+class TaskCreateRequest(BaseModel):
+    title: str
+    notes: str = ""
+    due_iso: str | None = None
+    due_text: str | None = None
+    priority: str = "medium"
+    subtasks: list[dict[str, Any]] = []
+    reminders_min: list[int] = [60]
+    recurrence_rrule: str | None = None
+
+
+class TaskUpdateRequest(BaseModel):
+    title: str | None = None
+    notes: str | None = None
+    due_iso: str | None = None
+    due_text: str | None = None
+    priority: str | None = None
+    status: str | None = None
+    subtasks: list[dict[str, Any]] | None = None
+
+
+class NoteCreateRequest(BaseModel):
+    title: str
+    markdown_body: str
+    tags: list[str] = []
+    source_type: str = "text"
+    source_url: str | None = None
+
+
+class FactUpsertRequest(BaseModel):
+    topic_key: str
+    category: str = "personal"
+    content: str
+
+
+class DiademToggleRequest(BaseModel):
+    enabled: bool
+
+
+class DiademConfigUpdateRequest(BaseModel):
+    config_values: dict[str, str] | None = None
+    autonomy_tier: str | None = None
+    enabled: bool | None = None
+
+
+class CustomMCPCreateRequest(BaseModel):
+    display_name: str
+    description: str = ""
+    transport: str = "streamable_http"  # streamable_http | sse | stdio
+    url: str = ""
+    command: str = ""
+    args: str = ""
+    auth_token: str = ""
+    category: str = "MCP Bridges"
+    icon_key: str = "plug"
+    autonomy_tier: str = "draft_approve"
+
+
+class DiademToolCallRequest(BaseModel):
+    args: dict[str, Any] = {}
+    draft_text: str = ""
+
+
+# --- Auth Routes ---
+
+@router.post("/auth/login")
+async def login(body: LoginRequest, settings: Settings = Depends(get_settings)):
+    if not verify_owner_credentials(body.username, body.password, settings):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials.")
+    return create_token_pair(body.username, settings)
+
+
+@router.post("/auth/refresh")
+async def refresh(body: RefreshRequest, settings: Settings = Depends(get_settings)):
+    sub = verify_token(body.refresh_token, expected_type="refresh", settings=settings)
+    return create_token_pair(sub, settings)
+
+
+# --- Chat & Voice Routes ---
+
+@router.post("/chat")
+async def chat_with_tiara(
+    body: ChatRequest,
+    request: Request,
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    orch = request.app.state.orchestrator
+    return await orch.handle_owner_message(
+        db=db,
+        text=body.message,
+        channel=body.channel,
+        history=body.history,
+        active_diadem=body.active_diadem,
+    )
+
+
+@router.post("/chat/voice")
+async def voice_chat_with_tiara(
+    request: Request,
+    audio: UploadFile = File(...),
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    stt = request.app.state.stt
+    orch = request.app.state.orchestrator
+    raw = await audio.read()
+    suffix = "." + (audio.filename.rsplit(".", 1)[-1] if audio.filename and "." in audio.filename else "ogg")
+    transcript = await stt.transcribe_bytes(raw, suffix=suffix)
+    result = await orch.handle_owner_message(db=db, text=transcript, channel="voice_api")
+    return {"transcript": transcript, **result}
+
+
+# --- Approvals & Edit-to-DPO Flywheel ---
+
+@router.get("/approvals")
+async def list_approvals(
+    status_filter: str = "pending",
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    stmt = select(ApprovalItem).order_by(ApprovalItem.created_at.desc())
+    if status_filter != "all":
+        stmt = stmt.where(ApprovalItem.status == status_filter)
+    rows = (await db.execute(stmt)).scalars().all()
+    return [
+        {
+            "id": a.id,
+            "short_code": a.short_code,
+            "diadem_name": a.diadem_name,
+            "tool_name": a.tool_name,
+            "draft_text": a.draft_text,
+            "risk_tier": a.risk_tier,
+            "reason": a.reason,
+            "status": a.status,
+            "created_at": a.created_at.isoformat() if a.created_at else None,
+        }
+        for a in rows
+    ]
+
+
+@router.post("/approvals/{id_or_code}/resolve")
+async def resolve_approval(
+    id_or_code: str,
+    body: ApprovalResolveRequest,
+    request: Request,
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    orch = request.app.state.orchestrator
+    try:
+        item, exec_res, dpo = await orch.registry.policy.resolve_approval(
+            db=db,
+            id_or_code=id_or_code,
+            action=body.action,
+            edited_text=body.edited_text,
+            execute_callback=lambda ap: orch.execute_approved_item(db, ap),
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "id": item.id,
+        "short_code": item.short_code,
+        "status": item.status,
+        "execution": exec_res,
+        "dpo_pair_logged": dpo is not None,
+    }
+
+
+@router.get("/ml/dpo-export.jsonl", response_class=PlainTextResponse)
+async def export_dpo_pairs(
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    """Export closed-loop Edit-to-DPO feedback pairs ready for `tiara-ml` re-tuning."""
+    rows = (await db.execute(select(DPOFeedbackPair).order_by(DPOFeedbackPair.created_at.asc()))).scalars().all()
+    lines = [
+        json.dumps(
+            {
+                "prompt_messages": r.prompt_messages,
+                "chosen": r.chosen_edited_reply,
+                "rejected": r.rejected_draft,
+                "adapter_target": r.adapter_target,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            },
+            ensure_ascii=False,
+        )
+        for r in rows
+    ]
+    return "\n".join(lines)
+
+
+# --- Tasks, Notes & Memory Routes ---
+
+@router.get("/tasks")
+async def list_tasks(
+    status_filter: str = "all",
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    stmt = select(Task).order_by(Task.due_at.asc())
+    if status_filter != "all":
+        stmt = stmt.where(Task.status == status_filter)
+    rows = (await db.execute(stmt)).scalars().all()
+    return [
+        {
+            "id": t.id,
+            "title": t.title,
+            "notes": t.notes or "",
+            "priority": t.priority,
+            "status": t.status,
+            "due_at": t.due_at.isoformat() if t.due_at else None,
+            "subtasks": list(t.subtasks or []),
+        }
+        for t in rows
+    ]
+
+
+@router.post("/tasks")
+async def create_task(
+    body: TaskCreateRequest,
+    request: Request,
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    orch = request.app.state.orchestrator
+    return await orch.registry.execute_with_policy(
+        full_tool_name="tasks_calendar.create_task",
+        args=body.model_dump(),
+        ctx=orch._make_ctx(db),
+        is_owner_initiated=True,
+    )
+
+
+@router.patch("/tasks/{task_id}")
+async def update_task(
+    task_id: str,
+    body: TaskUpdateRequest,
+    request: Request,
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    orch = request.app.state.orchestrator
+    payload = {k: v for k, v in body.model_dump().items() if v is not None}
+    payload["task_id"] = task_id
+    return await orch.registry.execute_with_policy(
+        full_tool_name="tasks_calendar.update_task",
+        args=payload,
+        ctx=orch._make_ctx(db),
+        is_owner_initiated=True,
+    )
+
+
+@router.delete("/tasks/{task_id}")
+async def delete_task(
+    task_id: str,
+    request: Request,
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    orch = request.app.state.orchestrator
+    diadem = orch.registry.diadems.get("tasks_calendar")
+    if diadem is None:
+        raise HTTPException(status_code=404, detail="tasks_calendar Diadem not registered.")
+    res = await diadem.execute_tool("delete_task", {"task_id": task_id}, orch._make_ctx(db))
+    return res.__dict__
+
+
+@router.get("/notes")
+async def search_or_list_notes(
+    q: str | None = None,
+    request: Request = None,
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    if q:
+        hits = await request.app.state.memory.semantic_search(db, query=q, top_k_notes=10)
+        rows = hits["notes"]
+    else:
+        rows = (await db.execute(select(Note).order_by(Note.created_at.desc()).limit(30))).scalars().all()
+    return [{"id": n.id, "title": n.title, "markdown_body": n.markdown_body, "tags": n.tags, "source_type": n.source_type} for n in rows]
+
+
+@router.post("/notes")
+async def create_note(
+    body: NoteCreateRequest,
+    request: Request,
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    orch = request.app.state.orchestrator
+    return await orch.registry.execute_with_policy(
+        full_tool_name="notetaker.save_note",
+        args=body.model_dump(),
+        ctx=orch._make_ctx(db),
+        is_owner_initiated=True,
+    )
+
+
+@router.get("/memory/facts")
+async def list_facts(
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    rows = (await db.execute(select(Fact).order_by(Fact.updated_at.desc()))).scalars().all()
+    return [
+        {"topic_key": f.topic_key, "category": f.category, "content": f.content, "source": f.source, "previous_versions": f.previous_versions}
+        for f in rows
+    ]
+
+
+@router.post("/memory/facts")
+async def upsert_fact_endpoint(
+    body: FactUpsertRequest,
+    request: Request,
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    fact = await request.app.state.memory.upsert_fact(
+        db=db, topic_key=body.topic_key, category=body.category, content=body.content, source="owner_message"
+    )
+    return {"topic_key": fact.topic_key, "content": fact.content, "previous_versions": fact.previous_versions}
+
+
+# --- Diadems & MCP Management ---
+
+@router.get("/diadems")
+async def list_diadems(
+    request: Request,
+    _owner: str = Depends(require_owner),
+):
+    return await request.app.state.registry.list_diadems()
+
+
+@router.patch("/diadems/{name}")
+async def toggle_diadem(
+    name: str,
+    body: DiademToggleRequest,
+    request: Request,
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        await request.app.state.registry.set_enabled(db, name=name, enabled=body.enabled)
+        return await request.app.state.registry.describe_diadem(name)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.patch("/diadems/{name}/config")
+async def update_diadem_config(
+    name: str,
+    body: DiademConfigUpdateRequest,
+    request: Request,
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        return await request.app.state.registry.update_config(
+            db,
+            name,
+            config_values=body.config_values,
+            autonomy_tier=body.autonomy_tier,
+            enabled=body.enabled,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/diadems/{name}/test")
+async def test_diadem(
+    name: str,
+    request: Request,
+    _owner: str = Depends(require_owner),
+):
+    try:
+        return await request.app.state.registry.test_diadem(name)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/diadems/waha_whatsapp/qr")
+async def get_waha_qr(
+    request: Request,
+    _owner: str = Depends(require_owner),
+):
+    return await request.app.state.registry.get_waha_qr()
+
+
+@router.post("/diadems/mcp", status_code=201)
+async def create_custom_mcp(
+    body: CustomMCPCreateRequest,
+    request: Request,
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        return await request.app.state.registry.create_custom_mcp(db, **body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/diadems/{name}")
+async def delete_custom_diadem(
+    name: str,
+    request: Request,
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        await request.app.state.registry.delete_custom_diadem(db, name)
+        return {"deleted": True, "name": name}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/diadems/{diadem_name}/tools/{tool_name}")
+async def invoke_diadem_tool(
+    diadem_name: str,
+    tool_name: str,
+    body: DiademToolCallRequest,
+    request: Request,
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    orch = request.app.state.orchestrator
+    try:
+        return await orch.registry.execute_with_policy(
+            full_tool_name=f"{diadem_name}.{tool_name}",
+            args=body.args,
+            ctx=orch._make_ctx(db),
+            draft_text=body.draft_text,
+            is_owner_initiated=True,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+# --- WAHA Core Multi-Endpoint Webhook (`tiara` or `personal`) ---
+
+@router.post("/webhooks/waha/{endpoint}")
+async def waha_webhook(
+    endpoint: str,
+    request: Request,
+    x_webhook_hmac: str | None = Header(default=None),
+    settings: Settings = Depends(get_settings),
+    db: AsyncSession = Depends(get_db),
+):
+    raw_body = await request.body()
+    if not verify_waha_hmac(raw_body, x_webhook_hmac, settings.waha_webhook_secret):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid WAHA HMAC signature.")
+
+    payload = json.loads(raw_body.decode("utf-8"))
+    if payload.get("event") not in ("message", "message.any"):
+        return {"ignored": True, "reason": "non-message event"}
+
+    msg = payload.get("payload", {})
+    if msg.get("fromMe"):
+        return {"ignored": True, "reason": "self-sent message"}
+
+    sender_id = str(msg.get("from", ""))
+    sender_name = str(msg.get("_data", {}).get("notifyName") or sender_id)
+    text = str(msg.get("body", "")).strip()
+    if not text:
+        return {"ignored": True, "reason": "empty body"}
+
+    orch = request.app.state.orchestrator
+    if endpoint == "tiara":
+        result = await orch.handle_owner_message(db=db, text=text, channel="waha_tiara")
+        return {"endpoint": endpoint, "handled": True, "reply": result.get("reply"), "tool_result": result.get("tool_result")}
+
+    if endpoint == "personal":
+        if not settings.waha_personal_enabled:
+            return {"ignored": True, "reason": "waha_personal disabled"}
+        result = await orch.handle_external_contact_message(
+            db=db, sender_phone=sender_id, sender_name=sender_name, text=text, channel="waha_personal"
+        )
+        return {"endpoint": endpoint, "handled": True, **result}
+
+    raise HTTPException(status_code=404, detail=f"Unknown WAHA endpoint {endpoint!r}")
+
+
+# --- Real-Time WebSocket Event Stream ---
+
+@router.websocket("/ws/events")
+async def ws_events(websocket: WebSocket):
+    bus = websocket.app.state.event_bus
+    await bus.connect(websocket)
+    try:
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        await bus.disconnect(websocket)

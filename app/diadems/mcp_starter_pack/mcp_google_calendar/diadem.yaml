@@ -1,0 +1,17 @@
+name: mcp_google_calendar
+version: "1.0.0"
+type: mcp
+description: "Free Google Calendar MCP server template for reading availability and creating events."
+enabled_by_default: false
+mcp:
+  transport: stdio
+  command: npx
+  args: ["-y", "@cocal/google-calendar-mcp"]
+  env_passthrough: ["GOOGLE_OAUTH_CREDENTIALS"]
+policy:
+  default_tier: draft_approve
+  tool_overrides:
+    list-events: auto_act
+    get-freebusy: auto_act
+    create-event: auto_act
+    delete-event: draft_approve

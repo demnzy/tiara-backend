@@ -1,0 +1,13 @@
+name: waha_whatsapp
+version: "1.0.0"
+type: python
+entrypoint: "app.diadems.builtin.waha_whatsapp.plugin:WAHAWhatsAppDiadem"
+description: "Multi-endpoint free WAHA Core (NOWEB) WhatsApp gateway for Tiara's number and optional personal WhatsApp."
+enabled_by_default: true
+tools:
+  send_owner_message:
+    default_tier: auto_act
+  send_personal_reply:
+    default_tier: draft_approve
+  get_session_status:
+    default_tier: auto_act
