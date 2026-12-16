@@ -9,7 +9,11 @@ import smtplib
 from email.message import EmailMessage
 from typing import Any
 
+from sqlalchemy import select
+
+from app.db.models import DiademConfig
 from app.diadems.base import BaseDiadem, DiademContext, ToolResult, ToolSpec
+from app.diadems.secrets import decrypt_secret
 
 
 def _fetch_unread_sync(host: str, port: int, user: str, password: str, limit: int = 10) -> list[dict[str, str]]:
@@ -82,26 +86,76 @@ class EmailDiadem(BaseDiadem):
             ),
         ]
 
+    async def _load_credentials(self, ctx: DiademContext) -> dict[str, Any]:
+        """Resolve IMAP/SMTP credentials from encrypted DB DiademConfig first, then .env fallback."""
+        s = ctx.settings
+        creds: dict[str, Any] = {
+            "imap_host": s.imap_host,
+            "imap_port": s.imap_port,
+            "smtp_host": s.smtp_host,
+            "smtp_port": s.smtp_port,
+            "email_address": s.email_username,
+            "app_password": s.email_password,
+        }
+        res = await ctx.db.execute(select(DiademConfig).where(DiademConfig.name == "email"))
+        row = res.scalar_one_or_none()
+        if row and isinstance(row.settings_json, dict):
+            vals = row.settings_json.get("values") or {}
+            if isinstance(vals, dict):
+                if vals.get("imap_host"):
+                    creds["imap_host"] = str(vals["imap_host"]).strip()
+                if vals.get("smtp_host"):
+                    creds["smtp_host"] = str(vals["smtp_host"]).strip()
+                if vals.get("email_address"):
+                    creds["email_address"] = str(vals["email_address"]).strip()
+                if vals.get("app_password"):
+                    creds["app_password"] = decrypt_secret(
+                        str(vals["app_password"]), s.jwt_secret_key
+                    ).strip()
+        return creds
+
     async def execute_tool(
         self, tool_name: str, args: dict[str, Any], ctx: DiademContext
     ) -> ToolResult:
-        s = ctx.settings
+        creds = await self._load_credentials(ctx)
         if tool_name == "list_unread":
-            if not (s.imap_host and s.email_username and s.email_password):
-                return ToolResult(ok=False, error="IMAP credentials not configured in .env.")
+            if not (creds["imap_host"] and creds["email_address"] and creds["app_password"]):
+                return ToolResult(ok=False, error="IMAP credentials not configured in Email Diadem setup.")
             limit = int(args.get("limit", 10))
-            emails = await asyncio.to_thread(_fetch_unread_sync, s.imap_host, s.imap_port, s.email_username, s.email_password, limit)
+            try:
+                emails = await asyncio.to_thread(
+                    _fetch_unread_sync,
+                    creds["imap_host"],
+                    int(creds["imap_port"]),
+                    creds["email_address"],
+                    creds["app_password"],
+                    limit,
+                )
+            except Exception as exc:
+                return ToolResult(ok=False, error=f"IMAP fetch failed: {exc}")
             return ToolResult(ok=True, data={"emails": emails}, summary=f"Fetched {len(emails)} unread emails.")
 
         if tool_name == "send_email":
-            if not (s.smtp_host and s.email_username and s.email_password):
-                return ToolResult(ok=False, error="SMTP credentials not configured in .env.")
+            if not (creds["smtp_host"] and creds["email_address"] and creds["app_password"]):
+                return ToolResult(ok=False, error="SMTP credentials not configured in Email Diadem setup.")
             to_addr = str(args.get("to", "")).strip()
             subject = str(args.get("subject", "")).strip()
             body = str(args.get("body", "")).strip()
             if not (to_addr and subject and body):
                 return ToolResult(ok=False, error="`to`, `subject`, and `body` are required.")
-            await asyncio.to_thread(_send_smtp_sync, s.smtp_host, s.smtp_port, s.email_username, s.email_password, to_addr, subject, body)
+            try:
+                await asyncio.to_thread(
+                    _send_smtp_sync,
+                    creds["smtp_host"],
+                    int(creds["smtp_port"]),
+                    creds["email_address"],
+                    creds["app_password"],
+                    to_addr,
+                    subject,
+                    body,
+                )
+            except Exception as exc:
+                return ToolResult(ok=False, error=f"SMTP send failed: {exc}")
             return ToolResult(ok=True, data={"to": to_addr, "subject": subject}, summary=f"Sent email to {to_addr}.")
 
         return ToolResult(ok=False, error=f"Unknown tool {tool_name!r}")
