@@ -29,21 +29,42 @@ _WEEKDAYS = {
 }
 
 
+_MONTHS = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+
+
 def parse_due_datetime(due_iso: str | None = None, due_text: str | None = None) -> datetime | None:
-    """Parse ISO-8601 or natural deadline strings ('today', 'tonight', 'tomorrow 4pm', 'Friday 5pm', 'in 2 hours')."""
-    if due_iso:
-        try:
-            dt = datetime.fromisoformat(due_iso.replace("Z", "+00:00"))
-            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-        except ValueError:
-            pass
+    """Parse ISO-8601, calendar dates ('Dec 20', '2026-12-20', '20/12/2026'), or natural deadlines."""
+    for candidate in (due_iso, due_text):
+        if candidate:
+            try:
+                raw_c = candidate.strip()
+                if re.match(r"^\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}(?::\d{2})?)?", raw_c):
+                    dt = datetime.fromisoformat(raw_c.replace("Z", "+00:00"))
+                    if dt.hour == 0 and dt.minute == 0 and len(raw_c) == 10:
+                        dt = dt.replace(hour=17, minute=0)
+                    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+            except ValueError:
+                pass
 
     if not due_text:
         return None
     low = due_text.strip().lower()
     now = datetime.now(timezone.utc)
 
-    m_in = re.search(r"in\s+(\d+)\s+(minute|min|hour|hr|day)s?", low)
+    m_in = re.search(r"in\s+(\d+)\s+(minute|min|hour|hr|day|week|wk)s?", low)
     if m_in:
         amt = int(m_in.group(1))
         unit = m_in.group(2)
@@ -51,27 +72,71 @@ def parse_due_datetime(due_iso: str | None = None, due_text: str | None = None) 
             return now + timedelta(minutes=amt)
         if unit.startswith(("hour", "hr")):
             return now + timedelta(hours=amt)
+        if unit.startswith(("week", "wk")):
+            return now + timedelta(weeks=amt)
         return now + timedelta(days=amt)
 
     base = now
     explicit_day = False
-    if "tomorrow" in low:
-        base = now + timedelta(days=1)
-        explicit_day = True
-    elif "today" in low or "tonight" in low:
-        base = now
-        explicit_day = True
-    elif "next week" in low:
-        base = now + timedelta(days=7)
-        explicit_day = True
-    else:
-        for name, wd in _WEEKDAYS.items():
-            if re.search(rf"\b{name}\b", low):
-                delta = (wd - now.weekday()) % 7
-                delta = 7 if delta == 0 else delta
-                base = now + timedelta(days=delta)
+
+    # Calendar month-name formats: "Dec 20", "20 Dec 2026", "December 20th"
+    m_mon1 = re.search(r"\b([a-z]{3,9})\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(\d{4}))?\b", low)
+    m_mon2 = re.search(r"\b(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]{3,9})(?:,?\s*(\d{4}))?\b", low)
+    if m_mon1 and m_mon1.group(1) in _MONTHS:
+        mon = _MONTHS[m_mon1.group(1)]
+        day = int(m_mon1.group(2))
+        yr = int(m_mon1.group(3)) if m_mon1.group(3) else now.year
+        try:
+            cand = datetime(yr, mon, day, 17, 0, tzinfo=timezone.utc)
+            if not m_mon1.group(3) and cand.date() < now.date():
+                cand = cand.replace(year=yr + 1)
+            base, explicit_day = cand, True
+        except ValueError:
+            pass
+    elif m_mon2 and m_mon2.group(2) in _MONTHS:
+        mon = _MONTHS[m_mon2.group(2)]
+        day = int(m_mon2.group(1))
+        yr = int(m_mon2.group(3)) if m_mon2.group(3) else now.year
+        try:
+            cand = datetime(yr, mon, day, 17, 0, tzinfo=timezone.utc)
+            if not m_mon2.group(3) and cand.date() < now.date():
+                cand = cand.replace(year=yr + 1)
+            base, explicit_day = cand, True
+        except ValueError:
+            pass
+
+    # Numeric DD/MM/YYYY or MM/DD/YYYY fallback
+    if not explicit_day:
+        m_num = re.search(r"\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b", low)
+        if m_num:
+            a, b = int(m_num.group(1)), int(m_num.group(2))
+            yr_raw = m_num.group(3)
+            yr = (2000 + int(yr_raw)) if yr_raw and len(yr_raw) == 2 else (int(yr_raw) if yr_raw else now.year)
+            day, mon = (a, b) if a > 12 else (b, a) if b > 12 else (a, b)
+            try:
+                base = datetime(yr, mon, day, 17, 0, tzinfo=timezone.utc)
                 explicit_day = True
-                break
+            except ValueError:
+                pass
+
+    if not explicit_day:
+        if "tomorrow" in low:
+            base = now + timedelta(days=1)
+            explicit_day = True
+        elif "today" in low or "tonight" in low:
+            base = now
+            explicit_day = True
+        elif "next week" in low:
+            base = now + timedelta(days=7)
+            explicit_day = True
+        else:
+            for name, wd in _WEEKDAYS.items():
+                if re.search(rf"\b{name}\b", low):
+                    delta = (wd - now.weekday()) % 7
+                    delta = 7 if delta == 0 else delta
+                    base = now + timedelta(days=delta)
+                    explicit_day = True
+                    break
 
     m_time = re.search(r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)", low)
     if m_time:

@@ -623,6 +623,15 @@ class TiaraOrchestrator:
                 await db.commit()
                 yield f"data: {json.dumps({'type': 'done', **scoped_res}, ensure_ascii=False)}\n\n"
                 return
+            # Never fall through to unrelated Diadems' tools when the user explicitly scoped a `/diadem`
+            fallback_reply = (
+                f"I couldn't complete that `{scoped_diadem}` action automatically. "
+                "Please rephrase with the exact details (e.g. recipient, subject/message, or due date) and try again."
+            )
+            db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=fallback_reply))
+            await db.commit()
+            yield f"data: {json.dumps({'type': 'done', 'reply': fallback_reply, 'learned_fact_key': None}, ensure_ascii=False)}\n\n"
+            return
 
         sys_prompt = ASSISTANT_SYSTEM_PROMPT.format(owner_name=self.settings.owner_name)
         if mem_block:
