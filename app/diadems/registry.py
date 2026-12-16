@@ -513,6 +513,51 @@ class DiademRegistry:
                 continue
         return tools
 
+    async def retrieve_relevant_tools(
+        self,
+        query: str,
+        embedder: Any,
+        *,
+        top_k: int = 4,
+        diadem_filter: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Semantic + lexical tool retriever returning OpenAI/Ollama `tools` schemas for top-K Diadem tools."""
+        all_tools = await self.list_active_tools()
+        if diadem_filter:
+            all_tools = [t for t in all_tools if t.diadem_name == diadem_filter]
+        if not all_tools:
+            return []
+
+        import math
+
+        def _cos(a: list[float], b: list[float]) -> float:
+            dot = sum(x * y for x, y in zip(a, b))
+            na = math.sqrt(sum(x * x for x in a)) or 1.0
+            nb = math.sqrt(sum(y * y for y in b)) or 1.0
+            return dot / (na * nb)
+
+        q_low = query.lower()
+        q_emb = embedder.embed(query)
+        scored: list[tuple[float, ToolSpec]] = []
+        for tool in all_tools:
+            doc = f"{tool.diadem_name} {tool.name} {tool.description}"
+            sim = _cos(q_emb, embedder.embed(doc))
+            kw_bonus = 0.25 if any(tok in doc.lower() for tok in re.findall(r"[a-z]{3,}", q_low)) else 0.0
+            scored.append((sim + kw_bonus, tool))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        chosen = [t for _, t in scored[:top_k]]
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": f"{t.diadem_name}__{t.name}",
+                    "description": t.description,
+                    "parameters": t.input_schema or {"type": "object", "properties": {}},
+                },
+            }
+            for t in chosen
+        ]
+
     async def execute_with_policy(
         self,
         full_tool_name: str,

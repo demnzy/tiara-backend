@@ -432,14 +432,26 @@ class TiaraOrchestrator:
         history: list[dict[str, str]] | None = None,
         active_diadem: str | None = None,
     ) -> AsyncIterator[str]:
-        """SSE generator yielding `data: {...}\\n\\n` events for instant token-by-token replies."""
+        """Industry-standard ReAct SSE loop: Semantic Tool Retrieval -> Ollama native `tools`
+        -> 3-Tier Policy Engine -> typed `tool_start` / `tool_result` (`ui_card`) / `approval_card` / `token`."""
         cleaned = text.strip()
-        # Instant fast-path for `/slash` Diadem commands, workspace commands, or approval commands
+        # Instant fast-path for explicit `/slash` Diadem commands, workspace commands, or approval commands
         if active_diadem or _SLASH_CMD_RE.match(cleaned) or _APPROVAL_CMD_RE.match(cleaned):
             res = await self.handle_owner_message(
                 db=db, text=cleaned, channel=channel, history=history, active_diadem=active_diadem
             )
-            yield f"data: {json.dumps({'type': 'done', **res}, ensure_ascii=False)}\n\n"
+            ui_card = None
+            action = res.get("diadem_action")
+            tr = res.get("tool_result")
+            if isinstance(action, dict):
+                entity = (tr.get("result") or {}).get("data") if isinstance(tr, dict) else None
+                ui_card = {
+                    "diadem": action["diadem"],
+                    "title": action["title"],
+                    "workspace_id": action.get("workspace_id"),
+                    "entity": entity if isinstance(entity, dict) else {},
+                }
+            yield f"data: {json.dumps({'type': 'done', **res, 'ui_card': ui_card}, ensure_ascii=False)}\n\n"
             return
 
         db.add(MessageLog(channel=channel, direction="inbound", sender=self.settings.owner_name, content=cleaned))
@@ -450,16 +462,119 @@ class TiaraOrchestrator:
         if mem_block:
             sys_prompt += "\n" + mem_block
 
-        messages = [{"role": "system", "content": sys_prompt}]
+        messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
         if history:
             messages.extend(history[-4:])
         messages.append({"role": "user", "content": cleaned})
 
+        # Layer 1: Semantic Tool Retrieval (only bind top-3 tools when message looks action-oriented)
+        tools: list[dict[str, Any]] | None = None
+        if not is_question_or_command(cleaned):
+            tools = await self.registry.retrieve_relevant_tools(cleaned, self.memory.embedder, top_k=3)
+
+        ctx = self._make_ctx(db)
         parts: list[str] = []
+        pending_calls: list[dict[str, Any]] = []
+        last_ui_card: dict[str, Any] | None = None
+        last_diadem_action: dict[str, Any] | None = None
+        last_approval_card: dict[str, Any] | None = None
+
         try:
-            async for token in self.llm.chat_stream(messages=messages, role="agent", temperature=0.35, max_tokens=240):
-                parts.append(token)
-                yield f"data: {json.dumps({'type': 'token', 'text': token}, ensure_ascii=False)}\n\n"
+            async for chunk in self.llm.chat_stream(
+                messages=messages, role="agent", temperature=0.35, max_tokens=240, tools=tools
+            ):
+                if chunk["type"] == "token":
+                    parts.append(chunk["text"])
+                    yield f"data: {json.dumps({'type': 'token', 'text': chunk['text']}, ensure_ascii=False)}\n\n"
+                elif chunk["type"] == "tool_calls":
+                    pending_calls.extend(chunk["calls"])
+
+            # Layer 2: Execute any native Ollama tool_calls through our 3-Tier Policy Engine
+            if pending_calls:
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": "".join(parts),
+                        "tool_calls": [
+                            {
+                                "id": c["id"],
+                                "type": "function",
+                                "function": {"name": c["name"], "arguments": c["arguments"]},
+                            }
+                            for c in pending_calls
+                        ],
+                    }
+                )
+                for call in pending_calls[:3]:
+                    raw_fn = str(call["name"])
+                    full_tool = raw_fn.replace("__", ".", 1) if "__" in raw_fn else raw_fn
+                    if "." not in full_tool:
+                        continue
+                    diadem_name, tool_name = full_tool.split(".", 1)
+                    try:
+                        parsed_args = json.loads(call["arguments"]) if call["arguments"] else {}
+                    except json.JSONDecodeError:
+                        parsed_args = {}
+
+                    yield f"data: {json.dumps({'type': 'tool_start', 'diadem': diadem_name, 'tool': tool_name}, ensure_ascii=False)}\n\n"
+
+                    outcome = await self.registry.execute_with_policy(
+                        full_tool_name=full_tool,
+                        args=parsed_args if isinstance(parsed_args, dict) else {},
+                        ctx=ctx,
+                        draft_text=str(parsed_args.get("body") or parsed_args.get("text") or ""),
+                        context_messages=[{"role": "user", "content": cleaned}],
+                        is_owner_initiated=True,
+                    )
+
+                    if outcome.get("status") == "queued_for_approval":
+                        last_approval_card = {
+                            "id": outcome.get("approval_id", ""),
+                            "short_code": outcome.get("short_code", ""),
+                            "diadem_name": diadem_name,
+                            "tool_name": tool_name,
+                            "draft_text": str(parsed_args.get("body") or parsed_args.get("text") or json.dumps(parsed_args)),
+                            "risk_tier": outcome.get("tier", "draft_approve"),
+                            "reason": outcome.get("reason", "Requires your approval."),
+                            "status": "pending",
+                        }
+                        yield f"data: {json.dumps({'type': 'approval_card', 'approval': last_approval_card}, ensure_ascii=False)}\n\n"
+                    else:
+                        entity = (outcome.get("result") or {}).get("data") if isinstance(outcome.get("result"), dict) else {}
+                        title = _UI_WORKSPACES.get(diadem_name) or diadem_name.replace("_", " ").title()
+                        last_ui_card = {
+                            "diadem": diadem_name,
+                            "tool": tool_name,
+                            "title": title,
+                            "workspace_id": diadem_name if diadem_name in _UI_WORKSPACES else None,
+                            "entity": entity if isinstance(entity, dict) else {},
+                        }
+                        if diadem_name in _UI_WORKSPACES:
+                            last_diadem_action = {
+                                "diadem": diadem_name,
+                                "title": title,
+                                "summary": str((outcome.get("result") or {}).get("summary") or f"Ran {tool_name}"),
+                                "workspace_id": diadem_name,
+                            }
+                        yield f"data: {json.dumps({'type': 'tool_result', 'ui_card': last_ui_card}, ensure_ascii=False)}\n\n"
+
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call["id"],
+                            "content": json.dumps(outcome, ensure_ascii=False),
+                        }
+                    )
+
+                # Stream Tiara's grounded final observation after tool execution
+                parts.clear()
+                async for chunk in self.llm.chat_stream(
+                    messages=messages, role="agent", temperature=0.30, max_tokens=200
+                ):
+                    if chunk["type"] == "token":
+                        parts.append(chunk["text"])
+                        yield f"data: {json.dumps({'type': 'token', 'text': chunk['text']}, ensure_ascii=False)}\n\n"
+
             reply = "".join(parts).strip()
         except Exception:
             fallback = await self.handle_owner_message(db=db, text=cleaned, channel=channel, history=history)
@@ -468,7 +583,7 @@ class TiaraOrchestrator:
 
         db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=reply))
         await db.commit()
-        yield f"data: {json.dumps({'type': 'done', 'reply': reply, 'learned_fact_key': None, 'diadem_action': None}, ensure_ascii=False)}\n\n"
+        yield f"data: {json.dumps({'type': 'done', 'reply': reply, 'learned_fact_key': None, 'diadem_action': last_diadem_action, 'ui_card': last_ui_card, 'approval_card': last_approval_card}, ensure_ascii=False)}\n\n"
 
     async def handle_external_contact_message(
         self,

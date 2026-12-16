@@ -400,3 +400,53 @@ def test_slash_commands_task_workspace_mutations_and_jump_cards(tmp_path: Path) 
         del_r = client.delete(f"/v1/tasks/{tid}", headers=headers)
         assert del_r.status_code == 200
         assert client.get("/v1/tasks", headers=headers).json() == []
+
+
+def test_react_sse_tool_calling_stream_and_ui_card(tmp_path: Path) -> None:
+    app, _, fake_llm = _make_test_app(tmp_path)
+
+    # Stub native Ollama ReAct stream: Turn 1 emits a tool_call, Turn 2 streams grounded tokens
+    call_count = {"n": 0}
+
+    async def fake_stream(messages, role="agent", temperature=0.35, max_tokens=240, tools=None):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            assert tools and any("tasks_calendar" in t["function"]["name"] for t in tools)
+            yield {
+                "type": "tool_calls",
+                "calls": [
+                    {
+                        "id": "call_1",
+                        "name": "tasks_calendar__create_task",
+                        "arguments": json.dumps({"title": "Ship ReAct loop", "priority": "high"}),
+                    }
+                ],
+            }
+        else:
+            yield {"type": "token", "text": "Done — "}
+            yield {"type": "token", "text": "added Ship ReAct loop."}
+
+    fake_llm.chat_stream = fake_stream
+
+    with TestClient(app) as client:
+        headers = _auth_headers(client)
+        resp = client.post(
+            "/v1/chat/stream",
+            json={"message": "schedule a high priority task to ship ReAct loop"},
+            headers=headers,
+        )
+        assert resp.status_code == 200
+        events = [
+            json.loads(line[6:])
+            for line in resp.text.splitlines()
+            if line.startswith("data: ")
+        ]
+        types = [e["type"] for e in events]
+        assert "tool_start" in types
+        assert "tool_result" in types
+        assert "token" in types
+        assert types[-1] == "done"
+        done_ev = events[-1]
+        assert done_ev["ui_card"]["diadem"] == "tasks_calendar"
+        assert done_ev["ui_card"]["entity"]["title"] == "Ship ReAct loop"
+        assert "Ship ReAct loop" in done_ev["reply"]
