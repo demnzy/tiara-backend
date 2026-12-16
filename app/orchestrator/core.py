@@ -435,42 +435,50 @@ class TiaraOrchestrator:
         """Industry-standard ReAct SSE loop: Semantic Tool Retrieval -> Ollama native `tools`
         -> 3-Tier Policy Engine -> typed `tool_start` / `tool_result` (`ui_card`) / `approval_card` / `token`."""
         cleaned = text.strip()
-        # Instant fast-path for explicit `/slash` Diadem commands, workspace commands, or approval commands
-        if active_diadem or _SLASH_CMD_RE.match(cleaned) or _APPROVAL_CMD_RE.match(cleaned):
-            res = await self.handle_owner_message(
-                db=db, text=cleaned, channel=channel, history=history, active_diadem=active_diadem
-            )
-            ui_card = None
-            action = res.get("diadem_action")
-            tr = res.get("tool_result")
-            if isinstance(action, dict):
-                entity = (tr.get("result") or {}).get("data") if isinstance(tr, dict) else None
-                ui_card = {
-                    "diadem": action["diadem"],
-                    "title": action["title"],
-                    "workspace_id": action.get("workspace_id"),
-                    "entity": entity if isinstance(entity, dict) else {},
-                }
-            yield f"data: {json.dumps({'type': 'done', **res, 'ui_card': ui_card}, ensure_ascii=False)}\n\n"
+        # Instant fast-path ONLY for 1-word approval commands (`approve A1B2C3`)
+        if _APPROVAL_CMD_RE.match(cleaned):
+            res = await self.handle_owner_message(db=db, text=cleaned, channel=channel, history=history)
+            yield f"data: {json.dumps({'type': 'done', **res}, ensure_ascii=False)}\n\n"
             return
+
+        # Parse optional `/diadem` prefix to scope tools WITHOUT bypassing model understanding!
+        scoped_diadem: str | None = active_diadem
+        user_prompt = cleaned
+        m_slash = _SLASH_CMD_RE.match(cleaned)
+        if m_slash:
+            raw_cmd = m_slash.group(1).lower()
+            resolved = _SLASH_ALIASES.get(raw_cmd) or (raw_cmd if raw_cmd in self.registry.diadems else None)
+            if resolved:
+                scoped_diadem = resolved
+                user_prompt = (m_slash.group(2) or "").strip() or f"Help me with {resolved}."
 
         db.add(MessageLog(channel=channel, direction="inbound", sender=self.settings.owner_name, content=cleaned))
         await db.commit()
 
-        mem_block = await self.memory.build_context_block(db, query=cleaned)
+        mem_block = await self.memory.build_context_block(db, query=user_prompt)
         sys_prompt = ASSISTANT_SYSTEM_PROMPT.format(owner_name=self.settings.owner_name)
+        if scoped_diadem:
+            sys_prompt += (
+                f"\nThe user explicitly invoked the `{scoped_diadem}` Diadem. "
+                "Understand their intent using [CORE_DOSSIER] and conversation history, "
+                "then call the appropriate tool with well-structured, synthesized content (never copy their raw instruction verbatim as the output)."
+            )
         if mem_block:
             sys_prompt += "\n" + mem_block
 
         messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
         if history:
             messages.extend(history[-4:])
-        messages.append({"role": "user", "content": cleaned})
+        messages.append({"role": "user", "content": user_prompt})
 
-        # Layer 1: Semantic Tool Retrieval (only bind top-3 tools when message looks action-oriented)
+        # Layer 1: Semantic Tool Retrieval (scoped strictly to the invoked Diadem if `/` was used)
         tools: list[dict[str, Any]] | None = None
-        if not is_question_or_command(cleaned):
-            tools = await self.registry.retrieve_relevant_tools(cleaned, self.memory.embedder, top_k=3)
+        if scoped_diadem:
+            tools = await self.registry.retrieve_relevant_tools(
+                user_prompt, self.memory.embedder, top_k=4, diadem_filter=scoped_diadem
+            )
+        elif not is_question_or_command(user_prompt):
+            tools = await self.registry.retrieve_relevant_tools(user_prompt, self.memory.embedder, top_k=3)
 
         ctx = self._make_ctx(db)
         parts: list[str] = []
