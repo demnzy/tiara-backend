@@ -6,7 +6,7 @@ import json
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, Header, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect, status
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -142,6 +142,27 @@ async def chat_with_tiara(
         channel=body.channel,
         history=body.history,
         active_diadem=body.active_diadem,
+    )
+
+
+@router.post("/chat/stream")
+async def stream_chat_with_tiara(
+    body: ChatRequest,
+    request: Request,
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    orch = request.app.state.orchestrator
+    return StreamingResponse(
+        orch.stream_owner_message(
+            db=db,
+            text=body.message,
+            channel=body.channel,
+            history=body.history,
+            active_diadem=body.active_diadem,
+        ),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
 

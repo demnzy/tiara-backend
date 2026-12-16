@@ -236,7 +236,7 @@ class MemoryService:
     ) -> str:
         """Assemble lean semantic top-6 `[CORE_DOSSIER]` + retrieved notes/episodes for fast CPU prefill."""
         hits = await self.semantic_search(
-            db, query=query, contact_id=contact_id, top_k_facts=6, top_k_notes=2, top_k_episodes=2
+            db, query=query, contact_id=contact_id, top_k_facts=4, top_k_notes=1, top_k_episodes=1
         )
         blocks: list[str] = []
 

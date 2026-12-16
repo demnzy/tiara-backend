@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 import json
 import re
 from typing import Any
@@ -356,11 +357,11 @@ class TiaraOrchestrator:
 
         messages = [{"role": "system", "content": sys_prompt}]
         if history:
-            messages.extend(history[-6:])
+            messages.extend(history[-4:])
         messages.append({"role": "user", "content": cleaned})
 
         try:
-            reply = await self.llm.chat(messages=messages, role="agent", temperature=0.35, max_tokens=280)
+            reply = await self.llm.chat(messages=messages, role="agent", temperature=0.35, max_tokens=240)
         except Exception:
             # Local preview / Ollama-offline fallback: still run native Diadems & memory!
             lower = cleaned.lower()
@@ -422,6 +423,52 @@ class TiaraOrchestrator:
             "tool_result": tool_result,
             "diadem_action": diadem_action,
         }
+
+    async def stream_owner_message(
+        self,
+        db: AsyncSession,
+        text: str,
+        channel: str = "api",
+        history: list[dict[str, str]] | None = None,
+        active_diadem: str | None = None,
+    ) -> AsyncIterator[str]:
+        """SSE generator yielding `data: {...}\\n\\n` events for instant token-by-token replies."""
+        cleaned = text.strip()
+        # Instant fast-path for `/slash` Diadem commands, workspace commands, or approval commands
+        if active_diadem or _SLASH_CMD_RE.match(cleaned) or _APPROVAL_CMD_RE.match(cleaned):
+            res = await self.handle_owner_message(
+                db=db, text=cleaned, channel=channel, history=history, active_diadem=active_diadem
+            )
+            yield f"data: {json.dumps({'type': 'done', **res}, ensure_ascii=False)}\n\n"
+            return
+
+        db.add(MessageLog(channel=channel, direction="inbound", sender=self.settings.owner_name, content=cleaned))
+        await db.commit()
+
+        mem_block = await self.memory.build_context_block(db, query=cleaned)
+        sys_prompt = ASSISTANT_SYSTEM_PROMPT.format(owner_name=self.settings.owner_name)
+        if mem_block:
+            sys_prompt += "\n" + mem_block
+
+        messages = [{"role": "system", "content": sys_prompt}]
+        if history:
+            messages.extend(history[-4:])
+        messages.append({"role": "user", "content": cleaned})
+
+        parts: list[str] = []
+        try:
+            async for token in self.llm.chat_stream(messages=messages, role="agent", temperature=0.35, max_tokens=240):
+                parts.append(token)
+                yield f"data: {json.dumps({'type': 'token', 'text': token}, ensure_ascii=False)}\n\n"
+            reply = "".join(parts).strip()
+        except Exception:
+            fallback = await self.handle_owner_message(db=db, text=cleaned, channel=channel, history=history)
+            yield f"data: {json.dumps({'type': 'done', **fallback}, ensure_ascii=False)}\n\n"
+            return
+
+        db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=reply))
+        await db.commit()
+        yield f"data: {json.dumps({'type': 'done', 'reply': reply, 'learned_fact_key': None, 'diadem_action': None}, ensure_ascii=False)}\n\n"
 
     async def handle_external_contact_message(
         self,
