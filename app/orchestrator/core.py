@@ -15,7 +15,7 @@ from app.diadems.base import DiademContext
 from app.diadems.registry import DiademRegistry
 from app.events.bus import EventBus
 from app.llm.client import DualModelClient
-from app.memory.service import MemoryService
+from app.memory.service import MemoryService, is_question_or_command
 
 _APPROVAL_CMD_RE = re.compile(
     r"(?i)^(approve|reject|edit)\s+([a-f0-9]{6})(?:[:\s]+(.+))?$"
@@ -299,50 +299,52 @@ class TiaraOrchestrator:
             except (LookupError, ValueError) as exc:
                 return {"reply": str(exc), "tool_result": None}
 
-        # 2. Route through `tiara-agent` [MODE: tool_router]
+        # 2. Route through `tiara-agent` [MODE: tool_router] ONLY when not a pure question
+        #    (cuts CPU inference latency in half on normal Q&A!)
         tool_result: dict[str, Any] | None = None
         learned_fact_key: str | None = None
         acted_diadem: str | None = None
 
-        try:
-            router_raw = await self.llm.chat(
-                messages=[
-                    {"role": "system", "content": TOOL_ROUTER_SYSTEM_PROMPT},
-                    {"role": "user", "content": f"[SENDER: owner_tobi]\nMessage: {cleaned}"},
-                ],
-                role="agent",
-                temperature=0.1,
-                max_tokens=220,
-                json_mode=True,
-            )
-            parsed = json.loads(router_raw)
-            tool_name = str(parsed.get("tool", "none"))
-            tool_args = parsed.get("args", {}) if isinstance(parsed.get("args"), dict) else {}
+        if not is_question_or_command(cleaned):
+            try:
+                router_raw = await self.llm.chat(
+                    messages=[
+                        {"role": "system", "content": TOOL_ROUTER_SYSTEM_PROMPT},
+                        {"role": "user", "content": f"[SENDER: owner_tobi]\nMessage: {cleaned}"},
+                    ],
+                    role="agent",
+                    temperature=0.1,
+                    max_tokens=160,
+                    json_mode=True,
+                )
+                parsed = json.loads(router_raw)
+                tool_name = str(parsed.get("tool", "none"))
+                tool_args = parsed.get("args", {}) if isinstance(parsed.get("args"), dict) else {}
 
-            if tool_name == "memory.upsert_fact":
-                fact_row = await self.memory.upsert_fact(
-                    db=db,
-                    topic_key=str(tool_args.get("key", "custom.note")),
-                    category=str(tool_args.get("category", "personal")),
-                    content=str(tool_args.get("fact", "")),
-                    source="owner_message",
-                    source_message=cleaned,
-                )
-                if fact_row is not None:
-                    learned_fact_key = fact_row.topic_key
-                    tool_result = {"status": "executed", "tool": "memory.upsert_fact", "key": fact_row.topic_key, "fact": fact_row.content}
-            elif tool_name != "none" and "." in tool_name:
-                acted_diadem = tool_name.split(".", 1)[0]
-                tool_result = await self.registry.execute_with_policy(
-                    full_tool_name=tool_name,
-                    args=tool_args,
-                    ctx=ctx,
-                    draft_text=str(tool_args.get("body") or tool_args.get("text") or ""),
-                    context_messages=[{"role": "user", "content": cleaned}],
-                    is_owner_initiated=True,
-                )
-        except Exception:
-            tool_result = None
+                if tool_name == "memory.upsert_fact":
+                    fact_row = await self.memory.upsert_fact(
+                        db=db,
+                        topic_key=str(tool_args.get("key", "custom.note")),
+                        category=str(tool_args.get("category", "personal")),
+                        content=str(tool_args.get("fact", "")),
+                        source="owner_message",
+                        source_message=cleaned,
+                    )
+                    if fact_row is not None:
+                        learned_fact_key = fact_row.topic_key
+                        tool_result = {"status": "executed", "tool": "memory.upsert_fact", "key": fact_row.topic_key, "fact": fact_row.content}
+                elif tool_name != "none" and "." in tool_name:
+                    acted_diadem = tool_name.split(".", 1)[0]
+                    tool_result = await self.registry.execute_with_policy(
+                        full_tool_name=tool_name,
+                        args=tool_args,
+                        ctx=ctx,
+                        draft_text=str(tool_args.get("body") or tool_args.get("text") or ""),
+                        context_messages=[{"role": "user", "content": cleaned}],
+                        is_owner_initiated=True,
+                    )
+            except Exception:
+                tool_result = None
 
         # 3. Compose grounded reply via `tiara-agent` (with graceful fallback when Ollama is offline)
         mem_block = await self.memory.build_context_block(db, query=cleaned)
@@ -358,7 +360,7 @@ class TiaraOrchestrator:
         messages.append({"role": "user", "content": cleaned})
 
         try:
-            reply = await self.llm.chat(messages=messages, role="agent", temperature=0.35, max_tokens=512)
+            reply = await self.llm.chat(messages=messages, role="agent", temperature=0.35, max_tokens=280)
         except Exception:
             # Local preview / Ollama-offline fallback: still run native Diadems & memory!
             lower = cleaned.lower()

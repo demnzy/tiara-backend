@@ -234,33 +234,24 @@ class MemoryService:
     async def build_context_block(
         self, db: AsyncSession, query: str, contact_id: str | None = None
     ) -> str:
-        """Assemble `[CORE_DOSSIER]` + key-free `[LIVE_MEMORY_UPDATES]` + retrieved notes/episodes."""
-        all_facts = (await db.execute(select(Fact).order_by(Fact.updated_at.desc()))).scalars().all()
-        live_updates = [f for f in all_facts if f.source == "owner_message"][:12]
-        seed_facts = [f for f in all_facts if f.source != "owner_message"]
-
+        """Assemble lean semantic top-6 `[CORE_DOSSIER]` + retrieved notes/episodes for fast CPU prefill."""
+        hits = await self.semantic_search(
+            db, query=query, contact_id=contact_id, top_k_facts=6, top_k_notes=2, top_k_episodes=2
+        )
         blocks: list[str] = []
-        if seed_facts:
+
+        if hits["facts"]:
             lines = [f"[CORE_DOSSIER: {self.settings.owner_name}]"]
-            for f in seed_facts[:25]:
+            for f in hits["facts"]:
                 lines.append(f"- {f.content}")
             blocks.append("\n".join(lines))
 
-        if live_updates:
-            lines = [
-                "[LIVE_MEMORY_UPDATES] (Newest facts from Tobi — ALWAYS override older baked-in memory if conflicting)"
-            ]
-            for f in live_updates:
-                dt = f.updated_at.strftime("%Y-%m-%d") if f.updated_at else "recent"
-                lines.append(f"- (Updated {dt}) {f.content}")
-            blocks.append("\n".join(lines))
-
-        hits = await self.semantic_search(db, query=query, contact_id=contact_id)
         if hits["notes"]:
             lines = ["[RELEVANT_NOTES]"]
             for n in hits["notes"]:
-                lines.append(f"- {n.title}: {n.markdown_body[:240]}")
+                lines.append(f"- {n.title}: {n.markdown_body[:220]}")
             blocks.append("\n".join(lines))
+
         if hits["episodes"]:
             lines = ["[RECENT_EPISODES]"]
             for ep in hits["episodes"]:

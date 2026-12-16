@@ -374,6 +374,26 @@ async def upsert_fact_endpoint(
     return {"topic_key": fact.topic_key, "content": fact.content, "previous_versions": fact.previous_versions}
 
 
+@router.get("/health/llm")
+async def llm_health(
+    _owner: str = Depends(require_owner),
+    settings: Settings = Depends(get_settings),
+):
+    """Report which Ollama models (`tobi-voice`, `tiara-agent`) are registered on the server."""
+    import httpx
+
+    base = settings.ollama_base_url.rstrip("/")
+    tags_url = base[:-3] + "/api/tags" if base.endswith("/v1") else f"{base}/api/tags"
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            r = await client.get(tags_url)
+            r.raise_for_status()
+            models = [m.get("name") for m in (r.json().get("models") or [])]
+        return {"ok": True, "models": models, "voice_model": settings.voice_model_name, "agent_model": settings.agent_model_name}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "models": []}
+
+
 # --- Diadems & MCP Management ---
 
 @router.get("/diadems")
