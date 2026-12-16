@@ -224,6 +224,20 @@ class TiaraOrchestrator:
 
         ctx = self._make_ctx(db)
 
+        if slash_diadem and slash_diadem in self.registry.diadems:
+            mem_block = await self.memory.build_context_block(db, query=slash_body or slash_diadem)
+            scoped_res = await self._execute_scoped_diadem_with_llm(
+                db=db,
+                scoped_diadem=slash_diadem,
+                user_prompt=slash_body or f"Help me with {slash_diadem}.",
+                mem_block=mem_block,
+                ctx=ctx,
+            )
+            if scoped_res is not None:
+                db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=scoped_res["reply"]))
+                await db.commit()
+                return scoped_res
+
         if slash_diadem == "tasks_calendar":
             tool_result, reply = await self._handle_task_workspace_command(db, slash_body, ctx)
             db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=reply))
@@ -424,6 +438,135 @@ class TiaraOrchestrator:
             "diadem_action": diadem_action,
         }
 
+    async def _execute_scoped_diadem_with_llm(
+        self,
+        db: AsyncSession,
+        scoped_diadem: str,
+        user_prompt: str,
+        mem_block: str,
+        ctx: DiademContext,
+    ) -> dict[str, Any] | None:
+        """Single-pass JSON-mode Diadem execution so `tiara-agent` understands the prompt
+        and synthesizes rich tool arguments (e.g. from [CORE_DOSSIER]) without relying on
+        Ollama's native `tools` Modelfile template or dumping raw prompt text verbatim."""
+        diadem = self.registry.diadems.get(scoped_diadem)
+        if diadem is None or scoped_diadem == "daily_briefing":
+            return None
+
+        raw_tools = await diadem.get_tools()
+        tool_specs = [
+            {
+                "tool": f"{scoped_diadem}.{t.name}",
+                "description": t.description,
+                "parameters": t.input_schema,
+            }
+            for t in raw_tools
+        ]
+        if not tool_specs:
+            return None
+
+        sys_prompt = (
+            f"You are Tiara, {self.settings.owner_name}'s personal AI agent.\n"
+            f"The user invoked the `{scoped_diadem}` Diadem. Understand what they want using [CORE_DOSSIER] "
+            "and output ONLY a single valid JSON object:\n"
+            '{"tool": "<diadem>.<tool_name>", "args": {...}, "reply": "<concise 1-2 sentence confirmation>"}\n'
+            "CRITICAL: Synthesize real, rich, well-structured content in `args` (for example, if asked to save "
+            "what you know about them as a note, write a real title and detailed Markdown summary of [CORE_DOSSIER] "
+            "in `markdown_body` — NEVER copy the user's raw instruction verbatim!).\n"
+            f"Available tools:\n{json.dumps(tool_specs, ensure_ascii=False)}\n"
+            + (mem_block or "")
+        )
+
+        try:
+            raw = await self.llm.chat(
+                messages=[
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                role="agent",
+                temperature=0.25,
+                max_tokens=360,
+                json_mode=True,
+            )
+            parsed = json.loads(raw)
+        except Exception:
+            return None
+
+        if not isinstance(parsed, dict) or not parsed.get("tool"):
+            return None
+
+        raw_tool = str(parsed["tool"]).strip()
+        if not raw_tool or raw_tool.lower() == "none":
+            return None
+
+        full_tool = raw_tool.replace("__", ".", 1)
+        if "." not in full_tool:
+            full_tool = f"{scoped_diadem}.{full_tool}"
+        diadem_name, tool_name = full_tool.split(".", 1)
+        valid_tools = {t.name for t in raw_tools}
+        if diadem_name != scoped_diadem or tool_name not in valid_tools:
+            return None
+        args = parsed.get("args") if isinstance(parsed.get("args"), dict) else {}
+
+        outcome = await self.registry.execute_with_policy(
+            full_tool_name=full_tool,
+            args=args,
+            ctx=ctx,
+            draft_text=str(args.get("body") or args.get("text") or ""),
+            context_messages=[{"role": "user", "content": user_prompt}],
+            is_owner_initiated=True,
+        )
+
+        title = _UI_WORKSPACES.get(diadem_name) or diadem_name.replace("_", " ").title()
+        entity = (outcome.get("result") or {}).get("data") if isinstance(outcome.get("result"), dict) else {}
+        summary = str((outcome.get("result") or {}).get("summary") or f"Ran {tool_name}")
+        reply = str(parsed.get("reply") or "").strip() or summary
+
+        approval_card = None
+        if outcome.get("status") == "queued_for_approval":
+            approval_card = {
+                "id": outcome.get("approval_id", ""),
+                "short_code": outcome.get("short_code", ""),
+                "diadem_name": diadem_name,
+                "tool_name": tool_name,
+                "draft_text": str(args.get("body") or args.get("text") or json.dumps(args)),
+                "risk_tier": outcome.get("tier", "draft_approve"),
+                "reason": outcome.get("reason", "Requires your approval."),
+                "status": "pending",
+            }
+            reply = f"Queued **{tool_name}** for your approval (`{approval_card['short_code']}`)."
+
+        ui_card = (
+            {
+                "diadem": diadem_name,
+                "tool": tool_name,
+                "title": title,
+                "workspace_id": diadem_name if diadem_name in _UI_WORKSPACES else None,
+                "entity": entity if isinstance(entity, dict) else {},
+            }
+            if approval_card is None
+            else None
+        )
+        diadem_action = (
+            {
+                "diadem": diadem_name,
+                "title": title,
+                "summary": summary,
+                "workspace_id": diadem_name,
+            }
+            if diadem_name in _UI_WORKSPACES and approval_card is None
+            else None
+        )
+
+        return {
+            "reply": reply,
+            "learned_fact_key": None,
+            "tool_result": outcome,
+            "diadem_action": diadem_action,
+            "ui_card": ui_card,
+            "approval_card": approval_card,
+        }
+
     async def stream_owner_message(
         self,
         db: AsyncSession,
@@ -433,7 +576,7 @@ class TiaraOrchestrator:
         active_diadem: str | None = None,
     ) -> AsyncIterator[str]:
         """Industry-standard ReAct SSE loop: Semantic Tool Retrieval -> Ollama native `tools`
-        -> 3-Tier Policy Engine -> typed `tool_start` / `tool_result` (`ui_card`) / `approval_card` / `token`."""
+        (with automatic JSON-mode / plain-stream resilience) -> 3-Tier Policy Engine -> typed UI cards."""
         cleaned = text.strip()
         # Instant fast-path ONLY for 1-word approval commands (`approve A1B2C3`)
         if _APPROVAL_CMD_RE.match(cleaned):
@@ -452,17 +595,40 @@ class TiaraOrchestrator:
                 scoped_diadem = resolved
                 user_prompt = (m_slash.group(2) or "").strip() or f"Help me with {resolved}."
 
+        # Emit immediate status frame so reverse proxies & clients know SSE is alive
+        yield f"data: {json.dumps({'type': 'status', 'text': f'Thinking with {scoped_diadem}…' if scoped_diadem else 'Thinking…'}, ensure_ascii=False)}\n\n"
+
         db.add(MessageLog(channel=channel, direction="inbound", sender=self.settings.owner_name, content=cleaned))
         await db.commit()
 
+        ctx = self._make_ctx(db)
         mem_block = await self.memory.build_context_block(db, query=user_prompt)
-        sys_prompt = ASSISTANT_SYSTEM_PROMPT.format(owner_name=self.settings.owner_name)
-        if scoped_diadem:
-            sys_prompt += (
-                f"\nThe user explicitly invoked the `{scoped_diadem}` Diadem. "
-                "Understand their intent using [CORE_DOSSIER] and conversation history, "
-                "then call the appropriate tool with well-structured, synthesized content (never copy their raw instruction verbatim as the output)."
+
+        # Single-pass intelligent Diadem execution when user explicitly invokes `/notes`, `/tasks`, etc.
+        if scoped_diadem and scoped_diadem in self.registry.diadems:
+            if scoped_diadem == "daily_briefing":
+                res = await self.handle_owner_message(db=db, text=cleaned, channel=channel, history=history)
+                yield f"data: {json.dumps({'type': 'done', **res}, ensure_ascii=False)}\n\n"
+                return
+            yield f"data: {json.dumps({'type': 'tool_start', 'diadem': scoped_diadem, 'tool': 'reasoning'}, ensure_ascii=False)}\n\n"
+            scoped_res = await self._execute_scoped_diadem_with_llm(
+                db=db,
+                scoped_diadem=scoped_diadem,
+                user_prompt=user_prompt,
+                mem_block=mem_block,
+                ctx=ctx,
             )
+            if scoped_res is not None:
+                if scoped_res.get("approval_card"):
+                    yield f"data: {json.dumps({'type': 'approval_card', 'approval': scoped_res['approval_card']}, ensure_ascii=False)}\n\n"
+                elif scoped_res.get("ui_card"):
+                    yield f"data: {json.dumps({'type': 'tool_result', 'ui_card': scoped_res['ui_card']}, ensure_ascii=False)}\n\n"
+                db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=scoped_res["reply"]))
+                await db.commit()
+                yield f"data: {json.dumps({'type': 'done', **scoped_res}, ensure_ascii=False)}\n\n"
+                return
+
+        sys_prompt = ASSISTANT_SYSTEM_PROMPT.format(owner_name=self.settings.owner_name)
         if mem_block:
             sys_prompt += "\n" + mem_block
 
@@ -471,16 +637,11 @@ class TiaraOrchestrator:
             messages.extend(history[-4:])
         messages.append({"role": "user", "content": user_prompt})
 
-        # Layer 1: Semantic Tool Retrieval (scoped strictly to the invoked Diadem if `/` was used)
+        # Layer 1: Semantic Tool Retrieval
         tools: list[dict[str, Any]] | None = None
-        if scoped_diadem:
-            tools = await self.registry.retrieve_relevant_tools(
-                user_prompt, self.memory.embedder, top_k=4, diadem_filter=scoped_diadem
-            )
-        elif not is_question_or_command(user_prompt):
+        if not is_question_or_command(user_prompt):
             tools = await self.registry.retrieve_relevant_tools(user_prompt, self.memory.embedder, top_k=3)
 
-        ctx = self._make_ctx(db)
         parts: list[str] = []
         pending_calls: list[dict[str, Any]] = []
         last_ui_card: dict[str, Any] | None = None
@@ -488,14 +649,27 @@ class TiaraOrchestrator:
         last_approval_card: dict[str, Any] | None = None
 
         try:
-            async for chunk in self.llm.chat_stream(
-                messages=messages, role="agent", temperature=0.35, max_tokens=240, tools=tools
-            ):
-                if chunk["type"] == "token":
-                    parts.append(chunk["text"])
-                    yield f"data: {json.dumps({'type': 'token', 'text': chunk['text']}, ensure_ascii=False)}\n\n"
-                elif chunk["type"] == "tool_calls":
-                    pending_calls.extend(chunk["calls"])
+            try:
+                async for chunk in self.llm.chat_stream(
+                    messages=messages, role="agent", temperature=0.35, max_tokens=240, tools=tools
+                ):
+                    if chunk["type"] == "token":
+                        parts.append(chunk["text"])
+                        yield f"data: {json.dumps({'type': 'token', 'text': chunk['text']}, ensure_ascii=False)}\n\n"
+                    elif chunk["type"] == "tool_calls":
+                        pending_calls.extend(chunk["calls"])
+            except Exception:
+                # If Ollama rejects `tools` (400: model does not support tools), stream cleanly without `tools`
+                if tools:
+                    parts.clear()
+                    async for chunk in self.llm.chat_stream(
+                        messages=messages, role="agent", temperature=0.35, max_tokens=240, tools=None
+                    ):
+                        if chunk["type"] == "token":
+                            parts.append(chunk["text"])
+                            yield f"data: {json.dumps({'type': 'token', 'text': chunk['text']}, ensure_ascii=False)}\n\n"
+                else:
+                    raise
 
             # Layer 2: Execute any native Ollama tool_calls through our 3-Tier Policy Engine
             if pending_calls:
