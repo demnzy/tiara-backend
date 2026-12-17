@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from datetime import datetime, timezone
 import json
 import re
 from typing import Any
@@ -564,11 +565,15 @@ class TiaraOrchestrator:
         if not tool_specs:
             return None
 
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC (%A)")
         sys_prompt = (
             f"You are Tiara, {self.settings.owner_name}'s personal AI agent.\n"
+            f"Current datetime: {now_iso} (User timezone: {self.settings.timezone}).\n"
             f"The user invoked the `{scoped_diadem}` Diadem. Understand what they want using [CORE_DOSSIER] "
             "and output ONLY a single valid JSON object in English:\n"
             '{"tool": "<diadem>.<tool_name>", "args": {...}, "reply": "<concise 1-2 sentence English confirmation>"}\n'
+            "If required information is missing (e.g. event title or date/time for scheduling), set `tool` to `none` "
+            "and ask a concise clarifying question in `reply`.\n"
             "CRITICAL: Respond strictly in English (never Chinese). Synthesize real, rich, well-structured content in `args` "
             "(for example, if asked to save what you know about them as a note, write a real title and detailed Markdown summary of [CORE_DOSSIER] "
             "in `markdown_body` — NEVER copy the user's raw instruction verbatim!).\n"
@@ -608,6 +613,16 @@ class TiaraOrchestrator:
 
         raw_tool = str(parsed["tool"]).strip()
         if not raw_tool or raw_tool.lower() == "none":
+            clarify = str(parsed.get("reply") or "").strip()
+            if clarify:
+                return {
+                    "reply": clarify,
+                    "learned_fact_key": None,
+                    "tool_result": None,
+                    "diadem_action": None,
+                    "ui_card": None,
+                    "approval_card": None,
+                }
             return None
 
         full_tool = raw_tool.replace("__", ".", 1)
@@ -629,9 +644,16 @@ class TiaraOrchestrator:
         )
 
         title = _UI_WORKSPACES.get(diadem_name) or diadem_name.replace("_", " ").title()
-        entity = (outcome.get("result") or {}).get("data") if isinstance(outcome.get("result"), dict) else {}
-        summary = str((outcome.get("result") or {}).get("summary") or f"Ran {tool_name}")
-        reply = str(parsed.get("reply") or "").strip() or summary
+        res_obj = outcome.get("result") if isinstance(outcome.get("result"), dict) else {}
+        entity = res_obj.get("data") if isinstance(res_obj.get("data"), dict) else {}
+        if res_obj.get("ok") is False:
+            err_msg = str(res_obj.get("error") or f"{tool_name} could not be completed.")
+            summary = err_msg
+            reply = f"Couldn't run **{tool_name}**: {err_msg}"
+        else:
+            summary = str(res_obj.get("summary") or f"Ran {tool_name}")
+            # Prefer real tool summary (e.g. list of events / emails) over generic model confirmation
+            reply = summary if res_obj.get("summary") else (str(parsed.get("reply") or "").strip() or summary)
 
         approval_card = None
         if outcome.get("status") == "queued_for_approval":
