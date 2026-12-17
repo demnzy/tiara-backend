@@ -43,6 +43,8 @@ _SLASH_ALIASES: dict[str, str] = {
     "calendar": "google_calendar",
     "gcal": "google_calendar",
     "google_calendar": "google_calendar",
+    "dump": "brain_dump",
+    "brain_dump": "brain_dump",
 }
 
 _UI_WORKSPACES: dict[str, str] = {
@@ -118,6 +120,23 @@ class TiaraOrchestrator:
                     return d_inf, p_inf
 
         low = cleaned.lower()
+
+        # 1b. Multi-Action Brain Dump auto-detection (explicit "brain dump:" OR 2+ distinct Diadem action cues in one ramble)
+        if "brain_dump" in self.registry.diadems:
+            if re.match(r"(?i)^brain\s*dump[:\s]+", cleaned):
+                return "brain_dump", re.sub(r"(?i)^brain\s*dump[:\s]+", "", cleaned).strip()
+            intent_hits = sum(
+                1
+                for pat in (
+                    r"\b(remind\s+me|add\s+a\s+task|create\s+a\s+task|deadline|submit)\b",
+                    r"\b(save\s+.+\s+note|take\s+a\s+note|make\s+a\s+note|note\s+about|in\s+my\s+vault)\b",
+                    r"\b(schedule\s+.+\s+(?:meeting|sync|call|event)|on\s+my\s+calendar|google\s+calendar)\b",
+                    r"\b(email|mail)\s+[\w.+-]+@[\w-]+\.[\w.-]+|\bemail\s+(?:dr\.?|prof\.?|[a-z]+)\b",
+                )
+                if re.search(pat, low)
+            )
+            if intent_hits >= 2:
+                return "brain_dump", cleaned
 
         # 2. Email intent (contains an email address + send/tell/draft verb, OR asks to check unread/inbox)
         if "email" in self.registry.diadems:
@@ -303,6 +322,12 @@ class TiaraOrchestrator:
             slash_diadem, slash_body = self._infer_diadem_intent(cleaned, history=history)
 
         ctx = self._make_ctx(db)
+
+        if slash_diadem == "brain_dump" and slash_body:
+            res = await self._execute_brain_dump(db=db, ramble=slash_body, ctx=ctx)
+            db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=res["reply"]))
+            await db.commit()
+            return res
 
         if slash_diadem and slash_diadem in self.registry.diadems:
             mem_block = await self.memory.build_context_block(db, query=slash_body or slash_diadem)
@@ -523,6 +548,117 @@ class TiaraOrchestrator:
             "diadem_action": diadem_action,
         }
 
+    async def _execute_brain_dump(
+        self,
+        db: AsyncSession,
+        ramble: str,
+        ctx: DiademContext,
+    ) -> dict[str, Any]:
+        """Policy-Native Split Brain Dump: auto-executes safe internal items (Tasks, Notes, Memory)
+        immediately and queues external/policy-gated items (Email, Calendar) as inline Approval Cards."""
+        diadem = self.registry.diadems.get("brain_dump")
+        if diadem is None:
+            return {"reply": "Brain Dump Diadem is not enabled.", "learned_fact_key": None}
+
+        extract_res = await diadem.execute_tool("explode_ramble", {"ramble": ramble}, ctx)
+        if not extract_res.ok:
+            return {"reply": f"Couldn't unpack that brain dump: {extract_res.error}", "learned_fact_key": None}
+
+        actions = (extract_res.data or {}).get("actions") or []
+        executed_lines: list[str] = []
+        queued_lines: list[str] = []
+        approval_cards: list[dict[str, Any]] = []
+        first_ui_card: dict[str, Any] | None = None
+
+        for act in actions[:6]:
+            if not isinstance(act, dict):
+                continue
+            full_tool = str(act.get("tool") or "").strip().replace("__", ".", 1)
+            a_args = act.get("args") if isinstance(act.get("args"), dict) else {}
+            if "." not in full_tool:
+                continue
+
+            if full_tool == "memory.upsert_fact":
+                fact_txt = str(a_args.get("fact") or "").strip()
+                if fact_txt:
+                    saved = await self.memory.upsert_fact(
+                        db=db,
+                        topic_key=str(a_args.get("key") or "general.brain_dump"),
+                        category=str(a_args.get("category") or "general"),
+                        content=fact_txt,
+                        source="brain_dump",
+                        source_message=ramble,
+                    )
+                    if saved is not None:
+                        executed_lines.append(f"- **Memory updated** (`{saved.topic_key}`): {saved.content}")
+                continue
+
+            d_name, t_name = full_tool.split(".", 1)
+            if d_name not in self.registry.diadems:
+                continue
+
+            outcome = await self.registry.execute_with_policy(
+                full_tool_name=full_tool,
+                args=a_args,
+                ctx=ctx,
+                draft_text=str(a_args.get("body") or a_args.get("text") or ""),
+                context_messages=[{"role": "user", "content": ramble}],
+                is_owner_initiated=True,
+            )
+
+            if outcome.get("status") == "queued_for_approval":
+                if t_name == "create_event":
+                    pretty = f"Event: {a_args.get('summary', 'Untitled')}\nStart: {a_args.get('start_iso', 'TBD')}"
+                elif t_name == "send_email":
+                    pretty = f"To: {a_args.get('to', '')}\nSubject: {a_args.get('subject', '')}\n\n{a_args.get('body', '')}"
+                else:
+                    pretty = str(a_args.get("body") or a_args.get("text") or json.dumps(a_args))
+                card = {
+                    "id": outcome.get("approval_id", ""),
+                    "short_code": outcome.get("short_code", ""),
+                    "diadem_name": d_name,
+                    "tool_name": t_name,
+                    "draft_text": pretty,
+                    "risk_tier": outcome.get("tier", "draft_approve"),
+                    "reason": outcome.get("reason", "Requires your approval."),
+                    "status": "pending",
+                }
+                approval_cards.append(card)
+                queued_lines.append(f"- **Queued `{d_name}.{t_name}`** (`{card['short_code']}`) — awaiting your approval below")
+            else:
+                res_obj = outcome.get("result") if isinstance(outcome.get("result"), dict) else {}
+                if res_obj.get("ok") is False:
+                    executed_lines.append(f"- **Skipped `{d_name}.{t_name}`**: {res_obj.get('error', 'error')}")
+                else:
+                    summary = str(res_obj.get("summary") or f"Ran {t_name}")
+                    executed_lines.append(f"- **{summary}**")
+                    if first_ui_card is None and isinstance(res_obj.get("data"), dict):
+                        first_ui_card = {
+                            "diadem": d_name,
+                            "tool": t_name,
+                            "title": _UI_WORKSPACES.get(d_name) or d_name.replace("_", " ").title(),
+                            "workspace_id": d_name if d_name in _UI_WORKSPACES else None,
+                            "entity": res_obj["data"],
+                        }
+
+        total = len(executed_lines) + len(queued_lines)
+        sections = [f"**Brain Dump · {total} action{'s' if total != 1 else ''} unpacked**"]
+        if executed_lines:
+            sections.append("### Done immediately\n" + "\n".join(executed_lines))
+        if queued_lines:
+            sections.append("### Waiting for your approval\n" + "\n".join(queued_lines))
+        reply = "\n\n".join(sections)
+
+        return {
+            "reply": reply,
+            "learned_fact_key": None,
+            "tool_result": {"status": "executed", "count": total},
+            "diadem_action": None,
+            "ui_card": first_ui_card,
+            "approval_card": approval_cards[0] if approval_cards else None,
+            "approval_cards": approval_cards,
+        }
+
     async def _execute_scoped_diadem_with_llm(
         self,
         db: AsyncSession,
@@ -740,7 +876,19 @@ class TiaraOrchestrator:
         ctx = self._make_ctx(db)
 
         # Instant deterministic fast-paths (0ms LLM wait) for unambiguous commands:
-        # 1) `/briefing`, 2) explicit `/notes Title: Body`, 3) direct `/tasks ...` mutations
+        # 1) `/briefing`, 2) `/dump` Brain Dump Orchestrator, 3) explicit `/notes Title: Body`, 4) direct `/tasks ...`
+        if scoped_diadem == "brain_dump" and user_prompt:
+            yield f"data: {json.dumps({'type': 'tool_start', 'diadem': 'brain_dump', 'tool': 'explode_ramble'}, ensure_ascii=False)}\n\n"
+            res = await self._execute_brain_dump(db=db, ramble=user_prompt, ctx=ctx)
+            for ap in res.get("approval_cards") or []:
+                yield f"data: {json.dumps({'type': 'approval_card', 'approval': ap}, ensure_ascii=False)}\n\n"
+            if res.get("ui_card"):
+                yield f"data: {json.dumps({'type': 'tool_result', 'ui_card': res['ui_card']}, ensure_ascii=False)}\n\n"
+            db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=res["reply"]))
+            await db.commit()
+            yield f"data: {json.dumps({'type': 'done', **res}, ensure_ascii=False)}\n\n"
+            return
+
         if scoped_diadem == "daily_briefing":
             res = await self.handle_owner_message(db=db, text=cleaned, channel=channel, history=history)
             yield f"data: {json.dumps({'type': 'done', **res}, ensure_ascii=False)}\n\n"

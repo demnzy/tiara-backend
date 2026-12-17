@@ -7,7 +7,9 @@ import gc
 import subprocess
 import tempfile
 import time
+import wave
 from pathlib import Path
+from typing import Any
 
 from app.config import Settings, get_settings
 
@@ -34,12 +36,10 @@ class LazyWhisperTranscriber:
         return self._model
 
     def _to_wav_16k(self, src: Path) -> Path:
-        """Convert browser WebM/Opus, M4A, or OGG into clean 16 kHz mono WAV via ffmpeg."""
-        if src.suffix.lower() == ".wav":
-            return src
+        """Convert browser WebM/Opus, M4A, or OGG into clean 16 kHz mono 16-bit PCM WAV via ffmpeg."""
         wav_path = src.with_suffix(".16k.wav")
         proc = subprocess.run(
-            ["ffmpeg", "-y", "-i", str(src), "-ar", "16000", "-ac", "1", "-f", "wav", str(wav_path)],
+            ["ffmpeg", "-y", "-i", str(src), "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", "-f", "wav", str(wav_path)],
             capture_output=True,
             timeout=25,
             check=False,
@@ -48,11 +48,20 @@ class LazyWhisperTranscriber:
             return wav_path
         return src
 
+    def _read_wav_float32(self, wav_path: Path) -> Any:
+        """Read 16-bit PCM WAV directly into float32 numpy array (bypasses PyAV `metadata_errors` incompatibility)."""
+        import numpy as np
+
+        with wave.open(str(wav_path), "rb") as wf:
+            pcm = wf.readframes(wf.getnframes())
+        return np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+
     def _transcribe_sync(self, audio_path: Path) -> str:
         model = self._load_sync()
         wav_path = self._to_wav_16k(audio_path)
         try:
-            segments, _ = model.transcribe(str(wav_path), beam_size=1, vad_filter=False)
+            audio_input: Any = self._read_wav_float32(wav_path) if wav_path.suffix == ".wav" else str(wav_path)
+            segments, _ = model.transcribe(audio_input, beam_size=1, vad_filter=False)
             return " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
         finally:
             if wav_path != audio_path:

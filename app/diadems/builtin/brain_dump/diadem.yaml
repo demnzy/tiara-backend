@@ -1,0 +1,9 @@
+name: brain_dump
+version: "1.0.0"
+type: python
+entrypoint: "app.diadems.builtin.brain_dump.plugin:BrainDumpDiadem"
+description: "Explodes one messy voice or text ramble into parallel Tasks, Notes, Calendar events, Emails, and Memory updates under Tiara's 3-Tier Policy."
+enabled_by_default: true
+tools:
+  explode_ramble:
+    default_tier: auto_act

@@ -92,6 +92,7 @@ def test_every_builtin_diadem_exposes_tools_and_valid_tiers(tmp_path: Path) -> N
         diadems = {d["name"]: d for d in r.json()}
 
         expected_builtins = {
+            "brain_dump",
             "daily_briefing",
             "email",
             "google_calendar",
@@ -296,3 +297,61 @@ def test_voice_endpoint_returns_clean_400_on_empty_audio(tmp_path: Path) -> None
         )
         assert r.status_code == 400
         assert "Empty audio" in r.json()["detail"]
+
+
+def test_brain_dump_policy_native_split_and_auto_trigger(tmp_path: Path) -> None:
+    """Brain Dump explodes 4 actions: Task + Note execute immediately; Email + Calendar queue for approval."""
+    app, _, fake_llm = _make_app(tmp_path)
+    with TestClient(app) as client:
+        headers = _auth(client)
+        orch = app.state.orchestrator
+
+        # Auto-detection: 2+ intents trigger brain_dump; single intent does NOT
+        assert (
+            orch._infer_diadem_intent(
+                "remind me to submit PTDF Friday, save a note about ESP32 quantization, and email dr.bala@futminna.edu.ng"
+            )[0]
+            == "brain_dump"
+        )
+        assert orch._infer_diadem_intent("remind me to submit PTDF Friday")[0] == "tasks_calendar"
+
+        # Put google_calendar & email on draft_approve
+        for dname in ("google_calendar", "email"):
+            client.patch(
+                f"/v1/diadems/{dname}/config",
+                json={"autonomy_tier": "draft_approve", "enabled": True},
+                headers=headers,
+            )
+
+        fake_llm.next_json = json.dumps(
+            {
+                "actions": [
+                    {"tool": "tasks_calendar.create_task", "args": {"title": "Submit PTDF files", "due_text": "Friday", "priority": "high"}},
+                    {"tool": "notetaker.save_note", "args": {"title": "ESP32 Quantization Idea", "markdown_body": "Use int8 CMSIS-NN.", "tags": ["esp32"]}},
+                    {"tool": "google_calendar.create_event", "args": {"summary": "PyTorch Club Sync", "start_iso": "2026-12-19T16:00:00+01:00"}},
+                    {"tool": "email.send_email", "args": {"to": "dr.bala@futminna.edu.ng", "subject": "Lab Manual", "body": "Good day Sir, checking in on the lab manual."}},
+                ]
+            }
+        )
+
+        res = client.post(
+            "/v1/chat",
+            json={"message": "/dump remind me to submit PTDF Friday, save a note about ESP32 quantization, schedule PyTorch Club sync, and email dr.bala@futminna.edu.ng"},
+            headers=headers,
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert "4 actions unpacked" in body["reply"]
+        assert "Done immediately" in body["reply"]
+        assert "Waiting for your approval" in body["reply"]
+        assert len(body["approval_cards"]) == 2
+        assert {c["tool_name"] for c in body["approval_cards"]} == {"create_event", "send_email"}
+
+        # Verify Task + Note actually persisted immediately in DB!
+        tasks = client.get("/v1/tasks", headers=headers).json()
+        notes = client.get("/v1/notes", headers=headers).json()
+        approvals = client.get("/v1/approvals", headers=headers).json()
+        assert any("PTDF" in t["title"] for t in tasks)
+        assert any("ESP32" in n["title"] for n in notes)
+        assert len(approvals) == 2
+
