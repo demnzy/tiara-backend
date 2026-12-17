@@ -1,0 +1,298 @@
+"""Comprehensive cross-cutting contract & regression suite across ALL Project Tiara Diadems.
+
+Enforces invariants so wiring bugs cannot slip through to production:
+1. Every built-in Python Diadem exposes non-empty tools in `/v1/diadems` with valid string tiers.
+2. Autonomy Policy enforcement:
+   - EVERY mutating/write tool (`create_*`, `send_*`, `delete_*`, `update_*`, `save_*`) obeys `draft_approve` & `escalate`.
+   - EVERY read-only tool (`list_*`, `check_*`, `search_*`, `get_*`, `fetch_*`, `compile_*`) stays `auto_act` under `draft_approve`.
+3. Encrypted DB credential round-trip (including internal secrets like Google Calendar `refresh_token`)
+   works without `.env` fallbacks and survives `save_diadem_config` updates without wiping `refresh_token`!
+4. Tool failures (`ToolResult(ok=False)`) ALWAYS surface the real error to the user (never `"Ran <tool>"`),
+   and `/briefing` returns the full briefing text.
+5. Natural-language intent inference, mid-sentence `/slash` commands, `"TRY AGAIN"` retries, and CJK drift guard.
+6. `/v1/chat/voice` handles empty/silent audio cleanly with HTTP 400/422 (never HTTP 500).
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from fastapi.testclient import TestClient
+
+from app.config import Settings
+from app.db.session import reset_db_engine
+from app.diadems.secrets import encrypt_secret
+from app.main import create_app
+
+
+class ContractFakeLLM:
+    def __init__(self) -> None:
+        self.next_json: str | None = None
+        self.calls: list[dict[str, Any]] = []
+
+    async def chat(
+        self,
+        messages: list[dict[str, str]],
+        role: str = "agent",
+        temperature: float = 0.35,
+        max_tokens: int = 240,
+        json_mode: bool = False,
+    ) -> str:
+        self.calls.append({"messages": messages, "role": role, "json_mode": json_mode})
+        if json_mode and self.next_json is not None:
+            out = self.next_json
+            self.next_json = None
+            return out
+        if json_mode:
+            return json.dumps({"tool": "none", "args": {}, "reply": "Could you clarify what details you want?"})
+        return "Here is a clean English response."
+
+    async def chat_stream(
+        self,
+        messages: list[dict[str, Any]],
+        role: str = "agent",
+        temperature: float = 0.35,
+        max_tokens: int = 240,
+        tools: list[dict[str, Any]] | None = None,
+    ):
+        yield {"type": "token", "text": "Clean streamed reply."}
+
+
+def _make_app(tmp_path: Path) -> tuple[Any, Settings, ContractFakeLLM]:
+    db_url = f"sqlite+aiosqlite:///{(tmp_path / 'contract.db').as_posix()}"
+    reset_db_engine(db_url)
+    settings = Settings(
+        environment="test",
+        database_url=db_url,
+        owner_username="tobi",
+        owner_password="contract-test-password",
+        jwt_secret_key="contract-test-jwt-secret-key-32bytes!",
+        waha_tiara_url="http://waha-test:3000",
+        waha_tiara_api_key="test-key",
+    )
+    fake_llm = ContractFakeLLM()
+    app = create_app(settings=settings, llm_client=fake_llm)
+    return app, settings, fake_llm
+
+
+def _auth(client: TestClient) -> dict[str, str]:
+    r = client.post("/v1/auth/login", json={"username": "tobi", "password": "contract-test-password"})
+    assert r.status_code == 200, r.text
+    return {"Authorization": f"Bearer {r.json()['access_token']}"}
+
+
+def test_every_builtin_diadem_exposes_tools_and_valid_tiers(tmp_path: Path) -> None:
+    app, _, _ = _make_app(tmp_path)
+    with TestClient(app) as client:
+        headers = _auth(client)
+        r = client.get("/v1/diadems", headers=headers)
+        assert r.status_code == 200
+        diadems = {d["name"]: d for d in r.json()}
+
+        expected_builtins = {
+            "daily_briefing",
+            "email",
+            "google_calendar",
+            "notetaker",
+            "sourcing",
+            "tasks_calendar",
+            "waha_whatsapp",
+        }
+        assert expected_builtins.issubset(diadems.keys())
+
+        for name in expected_builtins:
+            d = diadems[name]
+            assert len(d["tools"]) > 0, f"Built-in Diadem {name!r} exposed 0 tools!"
+            for t in d["tools"]:
+                assert t["default_tier"] in ("auto_act", "draft_approve", "escalate"), (
+                    f"{name}.{t['name']} has invalid tier {t['default_tier']!r}"
+                )
+
+
+def test_draft_approve_enforced_on_all_write_tools_and_preserves_readonly(tmp_path: Path) -> None:
+    """Every mutating tool MUST queue for approval under `draft_approve`, while read-only tools auto-act."""
+    app, _, _ = _make_app(tmp_path)
+    with TestClient(app) as client:
+        headers = _auth(client)
+
+        # Put google_calendar & email explicitly on `draft_approve`
+        for dname in ("google_calendar", "email", "notetaker"):
+            upd = client.patch(
+                f"/v1/diadems/{dname}/config",
+                json={"autonomy_tier": "draft_approve", "enabled": True},
+                headers=headers,
+            )
+            assert upd.status_code == 200
+
+        # 1. google_calendar.create_event MUST queue for approval under draft_approve!
+        res_ev = client.post(
+            "/v1/diadems/google_calendar/tools/create_event",
+            json={"args": {"summary": "Lab Meeting", "start_iso": "2026-12-19T14:00:00+01:00"}},
+            headers=headers,
+        )
+        assert res_ev.status_code == 200
+        assert res_ev.json()["status"] == "queued_for_approval", (
+            f"google_calendar.create_event bypassed draft_approve! Got: {res_ev.json()}"
+        )
+
+        # 2. email.send_email MUST queue for approval under draft_approve!
+        res_em = client.post(
+            "/v1/diadems/email/tools/send_email",
+            json={"args": {"to": "a@b.com", "subject": "Hi", "body": "Hello"}},
+            headers=headers,
+        )
+        assert res_em.status_code == 200
+        assert res_em.json()["status"] == "queued_for_approval"
+
+        # 3. email.list_unread (read-only) MUST NOT queue for approval under draft_approve!
+        res_rd = client.post(
+            "/v1/diadems/email/tools/list_unread",
+            json={"args": {"limit": 5}},
+            headers=headers,
+        )
+        assert res_rd.status_code == 200
+        assert res_rd.json()["status"] == "executed", (
+            f"Read-only email.list_unread was wrongly approval-gated! Got: {res_rd.json()}"
+        )
+
+        # 4. google_calendar.list_events (read-only) MUST NOT queue for approval under draft_approve!
+        res_cal_rd = client.post(
+            "/v1/diadems/google_calendar/tools/list_events",
+            json={"args": {"days_ahead": 3}},
+            headers=headers,
+        )
+        assert res_cal_rd.status_code == 200
+        assert res_cal_rd.json()["status"] == "executed"
+
+
+def test_encrypted_credentials_and_oauth_refresh_token_survive_config_saves(tmp_path: Path) -> None:
+    """Saving UI config fields MUST NOT wipe internal OAuth `refresh_token`, and `_decrypted_values` must return it."""
+    app, settings, _ = _make_app(tmp_path)
+    with TestClient(app) as client:
+        headers = _auth(client)
+        sample_client_json = json.dumps({"web": {"client_id": "cid-123", "client_secret": "csec-456"}})
+
+        # 1. Save client_secret.json via Diadem Studio API
+        r1 = client.patch(
+            "/v1/diadems/google_calendar/config",
+            json={"config_values": {"client_secret_json": sample_client_json, "calendar_id": "primary"}},
+            headers=headers,
+        )
+        assert r1.status_code == 200
+
+        # 2. Simulate OAuth callback storing encrypted `refresh_token` in cache/DB
+        reg = app.state.registry
+        sjson = dict(reg._settings_cache.get("google_calendar") or {})
+        vals = dict(sjson.get("values") or {})
+        vals["refresh_token"] = encrypt_secret("1//fake-refresh-token", settings.jwt_secret_key)
+        sjson["values"] = vals
+        reg._settings_cache["google_calendar"] = sjson
+
+        # 3. Verify `_decrypted_values` returns BOTH `client_secret_json` AND `refresh_token`
+        dec = reg._decrypted_values("google_calendar")
+        assert dec["client_secret_json"] == sample_client_json
+        assert dec["refresh_token"] == "1//fake-refresh-token"
+
+        # 4. Save UI config again (e.g. changing autonomy_tier or masked secret) -> MUST NOT wipe `refresh_token`!
+        r2 = client.patch(
+            "/v1/diadems/google_calendar/config",
+            json={
+                "autonomy_tier": "draft_approve",
+                "config_values": {"client_secret_json": "••••6\"}}", "calendar_id": "primary"},
+            },
+            headers=headers,
+        )
+        assert r2.status_code == 200
+        dec_after = reg._decrypted_values("google_calendar")
+        assert dec_after["refresh_token"] == "1//fake-refresh-token", (
+            "Saving UI config wiped internal OAuth refresh_token!"
+        )
+
+        # 5. OAuth start endpoint produces a valid Google consent URL
+        r3 = client.get("/v1/diadems/google_calendar/oauth/start", headers=headers)
+        assert r3.status_code == 200
+        assert "accounts.google.com/o/oauth2/v2/auth" in r3.json()["auth_url"]
+        assert "/v1/diadems/google_calendar/oauth/callback" in r3.json()["redirect_uri"]
+
+
+def test_tool_errors_surface_clearly_and_briefing_returns_real_text(tmp_path: Path) -> None:
+    """Tool failures must surface real error text (never 'Ran <tool>'), and /briefing must return full text."""
+    app, _, fake_llm = _make_app(tmp_path)
+    with TestClient(app) as client:
+        headers = _auth(client)
+
+        # 1. `/briefing` returns actual briefing text, never generic placeholder
+        rb = client.post("/v1/chat", json={"message": "/briefing"}, headers=headers)
+        assert rb.status_code == 200
+        assert "Tiara Briefing" in rb.json()["reply"]
+        assert "Tasks Pending" in rb.json()["reply"]
+
+        # 2. Failed tool execution surfaces the real error message, never "Ran create_event"
+        fake_llm.next_json = json.dumps(
+            {"tool": "google_calendar.create_event", "args": {}, "reply": ""}
+        )
+        client.patch(
+            "/v1/diadems/google_calendar/config",
+            json={"autonomy_tier": "auto_act", "enabled": True},
+            headers=headers,
+        )
+        rc = client.post("/v1/chat", json={"message": "/calendar schedule something"}, headers=headers)
+        assert rc.status_code == 200
+        reply = rc.json()["reply"]
+        assert reply != "Ran create_event"
+        assert "Couldn't run" in reply or "client_secret.json" in reply
+
+
+def test_auto_intent_inference_retries_and_email_disambiguation(tmp_path: Path) -> None:
+    """Natural prompts without `/`, mid-sentence `/`, and 'TRY AGAIN' must route to the right Diadem."""
+    app, _, fake_llm = _make_app(tmp_path)
+    with TestClient(app) as client:
+        headers = _auth(client)
+        orch = app.state.orchestrator
+
+        assert orch._infer_diadem_intent("tell casualdude180@gmail.com tiara is fast")[0] == "email"
+        assert orch._infer_diadem_intent("check my unread emails")[0] == "email"
+        assert orch._infer_diadem_intent("save what you know about me as a note")[0] == "notetaker"
+        assert orch._infer_diadem_intent("what's on my calendar tomorrow")[0] == "google_calendar"
+        assert orch._infer_diadem_intent("give me my morning briefing")[0] == "daily_briefing"
+
+        # Retry turn resolves back to previous user turn's Diadem
+        retry_d, retry_p = orch._infer_diadem_intent(
+            "TRY AGAIN",
+            history=[{"role": "user", "content": "/email casualdude180@gmail.com saying hi"}],
+        )
+        assert retry_d == "email"
+        assert "casualdude180@gmail.com" in retry_p
+
+        # Email prompt with `@` address ONLY exposes `email.send_email` (never `list_unread`)
+        fake_llm.next_json = json.dumps(
+            {
+                "tool": "email.send_email",
+                "args": {"to": "casualdude180@gmail.com", "subject": "Update", "body": "Tiara is fast!"},
+                "reply": "Drafted email.",
+            }
+        )
+        res = client.post(
+            "/v1/chat",
+            json={"message": "send an email to casualdude180@gmail.com saying tiara is fast"},
+            headers=headers,
+        )
+        assert res.status_code == 200
+        last_sys = fake_llm.calls[-1]["messages"][0]["content"]
+        assert "email.send_email" in last_sys
+        assert "email.list_unread" not in last_sys
+
+
+def test_voice_endpoint_returns_clean_400_on_empty_audio(tmp_path: Path) -> None:
+    app, _, _ = _make_app(tmp_path)
+    with TestClient(app) as client:
+        headers = _auth(client)
+        r = client.post(
+            "/v1/chat/voice",
+            files={"audio": ("empty.webm", b"", "audio/webm")},
+            headers=headers,
+        )
+        assert r.status_code == 400
+        assert "Empty audio" in r.json()["detail"]

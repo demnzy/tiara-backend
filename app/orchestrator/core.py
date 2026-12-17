@@ -297,8 +297,10 @@ class TiaraOrchestrator:
         db.add(MessageLog(channel=channel, direction="inbound", sender=self.settings.owner_name, content=cleaned))
         await db.commit()
 
-        # 0. Explicit `/slash` Diadem invocation (anywhere in sentence) or active Diadem workspace routing
+        # 0. Explicit `/slash` Diadem invocation OR automatic natural-language Diadem inference
         slash_diadem, slash_body = self._extract_slash_diadem(cleaned, active_diadem)
+        if slash_diadem is None:
+            slash_diadem, slash_body = self._infer_diadem_intent(cleaned, history=history)
 
         ctx = self._make_ctx(db)
 
