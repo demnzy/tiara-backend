@@ -290,7 +290,12 @@ class TiaraOrchestrator:
                 is_owner_initiated=True,
             )
             res_data = (tool_result.get("result") or {}).get("data") or {}
-            reply = str(res_data.get("briefing_markdown") or "Compiled your daily briefing.")
+            reply = str(
+                res_data.get("briefing")
+                or res_data.get("briefing_markdown")
+                or (tool_result.get("result") or {}).get("summary")
+                or "Compiled your daily briefing."
+            )
             db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=reply))
             await db.commit()
             return {"reply": reply, "learned_fact_key": None, "tool_result": tool_result}
@@ -456,7 +461,17 @@ class TiaraOrchestrator:
         if diadem is None or scoped_diadem == "daily_briefing":
             return None
 
-        raw_tools = await diadem.get_tools()
+        try:
+            raw_tools = await diadem.get_tools()
+        except Exception as exc:
+            return {
+                "reply": f"Couldn't reach the `{scoped_diadem}` Diadem ({exc}). Check its setup in the Diadems tab.",
+                "learned_fact_key": None,
+                "tool_result": None,
+                "diadem_action": None,
+                "ui_card": None,
+                "approval_card": None,
+            }
         tool_specs = [
             {
                 "tool": f"{scoped_diadem}.{t.name}",
