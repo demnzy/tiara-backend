@@ -657,12 +657,18 @@ class TiaraOrchestrator:
 
         approval_card = None
         if outcome.get("status") == "queued_for_approval":
+            if tool_name == "create_event":
+                pretty_draft = f"Event: {args.get('summary', 'Untitled')}\nStart: {args.get('start_iso', 'TBD')}"
+                if args.get("location"):
+                    pretty_draft += f"\nLocation: {args['location']}"
+            else:
+                pretty_draft = str(args.get("body") or args.get("text") or json.dumps(args))
             approval_card = {
                 "id": outcome.get("approval_id", ""),
                 "short_code": outcome.get("short_code", ""),
                 "diadem_name": diadem_name,
                 "tool_name": tool_name,
-                "draft_text": str(args.get("body") or args.get("text") or json.dumps(args)),
+                "draft_text": pretty_draft,
                 "risk_tier": outcome.get("tier", "draft_approve"),
                 "reason": outcome.get("reason", "Requires your approval."),
                 "status": "pending",

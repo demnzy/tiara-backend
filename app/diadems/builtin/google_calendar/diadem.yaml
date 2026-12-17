@@ -10,4 +10,4 @@ tools:
   check_availability:
     default_tier: auto_act
   create_event:
-    default_tier: auto_act
+    default_tier: draft_approve
