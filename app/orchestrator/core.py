@@ -598,20 +598,88 @@ class TiaraOrchestrator:
         await db.commit()
 
         ctx = self._make_ctx(db)
-        mem_block = await self.memory.build_context_block(db, query=user_prompt)
 
-        # Single-pass intelligent Diadem execution when user explicitly invokes `/notes`, `/tasks`, etc.
-        if scoped_diadem and scoped_diadem in self.registry.diadems:
-            if scoped_diadem == "daily_briefing":
-                res = await self.handle_owner_message(db=db, text=cleaned, channel=channel, history=history)
-                yield f"data: {json.dumps({'type': 'done', **res}, ensure_ascii=False)}\n\n"
+        # Instant deterministic fast-paths (0ms LLM wait) for unambiguous commands:
+        # 1) `/briefing`, 2) explicit `/notes Title: Body`, 3) direct `/tasks ...` mutations
+        if scoped_diadem == "daily_briefing":
+            res = await self.handle_owner_message(db=db, text=cleaned, channel=channel, history=history)
+            yield f"data: {json.dumps({'type': 'done', **res}, ensure_ascii=False)}\n\n"
+            return
+
+        if scoped_diadem == "notetaker" and ":" in user_prompt:
+            parts = user_prompt.split(":", 1)
+            n_title = parts[0].strip()
+            n_body = parts[1].strip()
+            if n_title and n_body:
+                outcome = await self.registry.execute_with_policy(
+                    full_tool_name="notetaker.save_note",
+                    args={"title": n_title, "markdown_body": n_body, "tags": ["capture"]},
+                    ctx=ctx,
+                    is_owner_initiated=True,
+                )
+                entity = (outcome.get("result") or {}).get("data") or {}
+                reply = f"Saved note **{n_title}** to your Vault."
+                ui_card = {
+                    "diadem": "notetaker",
+                    "tool": "save_note",
+                    "title": _UI_WORKSPACES["notetaker"],
+                    "workspace_id": "notetaker",
+                    "entity": entity,
+                }
+                diadem_action = {
+                    "diadem": "notetaker",
+                    "title": _UI_WORKSPACES["notetaker"],
+                    "summary": f"Saved '{n_title}'",
+                    "workspace_id": "notetaker",
+                }
+                db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=reply))
+                await db.commit()
+                yield f"data: {json.dumps({'type': 'tool_result', 'ui_card': ui_card}, ensure_ascii=False)}\n\n"
+                yield f"data: {json.dumps({'type': 'done', 'reply': reply, 'learned_fact_key': None, 'diadem_action': diadem_action, 'ui_card': ui_card}, ensure_ascii=False)}\n\n"
                 return
+
+        if scoped_diadem == "tasks_calendar" and user_prompt:
+            outcome, reply = await self._handle_task_workspace_command(db, user_prompt, ctx)
+            entity = (outcome.get("result") or {}).get("data") if isinstance(outcome.get("result"), dict) else {}
+            ui_card = (
+                {
+                    "diadem": "tasks_calendar",
+                    "tool": "create_task",
+                    "title": _UI_WORKSPACES["tasks_calendar"],
+                    "workspace_id": "tasks_calendar",
+                    "entity": entity,
+                }
+                if isinstance(entity, dict) and entity.get("id")
+                else None
+            )
+            diadem_action = {
+                "diadem": "tasks_calendar",
+                "title": _UI_WORKSPACES["tasks_calendar"],
+                "summary": reply.replace("**", ""),
+                "workspace_id": "tasks_calendar",
+            }
+            db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=reply))
+            await db.commit()
+            if ui_card:
+                yield f"data: {json.dumps({'type': 'tool_result', 'ui_card': ui_card}, ensure_ascii=False)}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'reply': reply, 'learned_fact_key': None, 'diadem_action': diadem_action, 'ui_card': ui_card}, ensure_ascii=False)}\n\n"
+            return
+
+        # KV-Prefix-Cache-friendly context split:
+        # Static `[CORE_DOSSIER]` stays byte-identical in `system` so Ollama reuses its KV cache!
+        # Dynamic `[RETRIEVED_DETAILS]` goes right before the user's message.
+        static_dossier = await self.memory.build_static_dossier(db)
+        dynamic_ctx = await self.memory.build_dynamic_context(db, query=user_prompt)
+
+        # Single-pass intelligent Diadem execution when user explicitly invokes `/notes`, `/email`, `/sourcing`, etc.
+        if scoped_diadem and scoped_diadem in self.registry.diadems:
             yield f"data: {json.dumps({'type': 'tool_start', 'diadem': scoped_diadem, 'tool': 'reasoning'}, ensure_ascii=False)}\n\n"
+            combined_mem = "\n".join(p for p in (static_dossier, dynamic_ctx) if p)
             scoped_res = await self._execute_scoped_diadem_with_llm(
                 db=db,
                 scoped_diadem=scoped_diadem,
                 user_prompt=user_prompt,
-                mem_block=mem_block,
+                mem_block=combined_mem,
                 ctx=ctx,
             )
             if scoped_res is not None:
@@ -634,13 +702,14 @@ class TiaraOrchestrator:
             return
 
         sys_prompt = ASSISTANT_SYSTEM_PROMPT.format(owner_name=self.settings.owner_name)
-        if mem_block:
-            sys_prompt += "\n" + mem_block
+        if static_dossier:
+            sys_prompt += "\n" + static_dossier
 
         messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
         if history:
             messages.extend(history[-4:])
-        messages.append({"role": "user", "content": user_prompt})
+        user_turn = f"{dynamic_ctx}\n\n{user_prompt}" if dynamic_ctx else user_prompt
+        messages.append({"role": "user", "content": user_turn})
 
         # Layer 1: Semantic Tool Retrieval
         tools: list[dict[str, Any]] | None = None

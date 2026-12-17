@@ -231,31 +231,56 @@ class MemoryService:
             "episodes": _rank(episodes, lambda e: e.summary, top_k_episodes),
         }
 
-    async def build_context_block(
+    async def build_static_dossier(self, db: AsyncSession, max_facts: int = 12) -> str:
+        """Deterministic, byte-identical `[CORE_DOSSIER]` for Ollama KV prefix caching."""
+        rows = (
+            await db.execute(select(Fact).order_by(Fact.topic_key.asc()))
+        ).scalars().all()
+        if not rows:
+            return ""
+        # Prioritize core identity/academic/epistemic facts first, sorted deterministically
+        priority_cats = ("identity", "education", "academics", "epistemic", "projects", "work", "personal")
+        ordered = sorted(
+            rows,
+            key=lambda f: (
+                0 if (f.category or "").lower() in priority_cats else 1,
+                f.topic_key,
+            ),
+        )[:max_facts]
+        lines = [f"[CORE_DOSSIER: {self.settings.owner_name}]"]
+        for f in ordered:
+            lines.append(f"- {f.content}")
+        return "\n".join(lines)
+
+    async def build_dynamic_context(
         self, db: AsyncSession, query: str, contact_id: str | None = None
     ) -> str:
-        """Assemble lean semantic top-6 `[CORE_DOSSIER]` + retrieved notes/episodes for fast CPU prefill."""
+        """Query-specific semantic details placed in the user turn so the system KV prefix stays cached."""
         hits = await self.semantic_search(
-            db, query=query, contact_id=contact_id, top_k_facts=4, top_k_notes=1, top_k_episodes=1
+            db, query=query, contact_id=contact_id, top_k_facts=3, top_k_notes=1, top_k_episodes=1
         )
         blocks: list[str] = []
-
         if hits["facts"]:
-            lines = [f"[CORE_DOSSIER: {self.settings.owner_name}]"]
+            lines = ["[RETRIEVED_DETAILS]"]
             for f in hits["facts"]:
                 lines.append(f"- {f.content}")
             blocks.append("\n".join(lines))
-
         if hits["notes"]:
             lines = ["[RELEVANT_NOTES]"]
             for n in hits["notes"]:
                 lines.append(f"- {n.title}: {n.markdown_body[:220]}")
             blocks.append("\n".join(lines))
-
         if hits["episodes"]:
             lines = ["[RECENT_EPISODES]"]
             for ep in hits["episodes"]:
                 lines.append(f"- {ep.summary}")
             blocks.append("\n".join(lines))
-
         return "\n".join(blocks)
+
+    async def build_context_block(
+        self, db: AsyncSession, query: str, contact_id: str | None = None
+    ) -> str:
+        """Backwards-compatible combined context block."""
+        static_part = await self.build_static_dossier(db)
+        dynamic_part = await self.build_dynamic_context(db, query=query, contact_id=contact_id)
+        return "\n".join(p for p in (static_part, dynamic_part) if p)
