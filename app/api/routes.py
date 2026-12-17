@@ -176,8 +176,15 @@ async def voice_chat_with_tiara(
     stt = request.app.state.stt
     orch = request.app.state.orchestrator
     raw = await audio.read()
-    suffix = "." + (audio.filename.rsplit(".", 1)[-1] if audio.filename and "." in audio.filename else "ogg")
-    transcript = await stt.transcribe_bytes(raw, suffix=suffix)
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty audio recording received.")
+    suffix = "." + (audio.filename.rsplit(".", 1)[-1] if audio.filename and "." in audio.filename else "webm")
+    try:
+        transcript = await stt.transcribe_bytes(raw, suffix=suffix)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Voice transcription failed: {exc}") from exc
+    if not transcript.strip():
+        raise HTTPException(status_code=422, detail="No speech detected in that recording — try speaking closer to the mic.")
     result = await orch.handle_owner_message(db=db, text=transcript, channel="voice_api")
     return {"transcript": transcript, **result}
 

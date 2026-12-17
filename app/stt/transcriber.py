@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -32,10 +33,30 @@ class LazyWhisperTranscriber:
         self._last_used = time.monotonic()
         return self._model
 
+    def _to_wav_16k(self, src: Path) -> Path:
+        """Convert browser WebM/Opus, M4A, or OGG into clean 16 kHz mono WAV via ffmpeg."""
+        if src.suffix.lower() == ".wav":
+            return src
+        wav_path = src.with_suffix(".16k.wav")
+        proc = subprocess.run(
+            ["ffmpeg", "-y", "-i", str(src), "-ar", "16000", "-ac", "1", "-f", "wav", str(wav_path)],
+            capture_output=True,
+            timeout=25,
+            check=False,
+        )
+        if proc.returncode == 0 and wav_path.exists() and wav_path.stat().st_size > 44:
+            return wav_path
+        return src
+
     def _transcribe_sync(self, audio_path: Path) -> str:
         model = self._load_sync()
-        segments, _ = model.transcribe(str(audio_path), beam_size=1, vad_filter=True)
-        return " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+        wav_path = self._to_wav_16k(audio_path)
+        try:
+            segments, _ = model.transcribe(str(wav_path), beam_size=1, vad_filter=False)
+            return " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+        finally:
+            if wav_path != audio_path:
+                wav_path.unlink(missing_ok=True)
 
     async def transcribe_bytes(self, audio_bytes: bytes, suffix: str = ".ogg") -> str:
         async with self._lock:
