@@ -711,10 +711,18 @@ class TiaraOrchestrator:
         user_turn = f"{dynamic_ctx}\n\n{user_prompt}" if dynamic_ctx else user_prompt
         messages.append({"role": "user", "content": user_turn})
 
-        # Layer 1: Semantic Tool Retrieval
+        # Layer 1: Only pass native `tools` when the message looks like an explicit action request
+        # (never bloat casual greetings like "hello" with 500 tokens of tool JSON schemas!)
         tools: list[dict[str, Any]] | None = None
-        if not is_question_or_command(user_prompt):
-            tools = await self.registry.retrieve_relevant_tools(user_prompt, self.memory.embedder, top_k=3)
+        if not is_question_or_command(user_prompt) and len(user_prompt.split()) >= 4:
+            if re.search(
+                r"\b(remind|schedule|task|deadline|note|save|email|mail|send|draft|whatsapp|search|research|briefing|calendar)\b",
+                user_prompt,
+                re.IGNORECASE,
+            ):
+                tools = await self.registry.retrieve_relevant_tools(
+                    user_prompt, self.memory.embedder, top_k=2
+                )
 
         parts: list[str] = []
         pending_calls: list[dict[str, Any]] = []
