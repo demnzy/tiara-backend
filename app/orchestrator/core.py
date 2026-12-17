@@ -39,6 +39,9 @@ _SLASH_ALIASES: dict[str, str] = {
     "waha_whatsapp": "waha_whatsapp",
     "email": "email",
     "sourcing": "sourcing",
+    "calendar": "google_calendar",
+    "gcal": "google_calendar",
+    "google_calendar": "google_calendar",
 }
 
 _UI_WORKSPACES: dict[str, str] = {
@@ -144,7 +147,14 @@ class TiaraOrchestrator:
         ):
             return "tasks_calendar", cleaned
 
-        # 6. Web sourcing / research intent
+        # 6. Google Calendar intent
+        if "google_calendar" in self.registry.diadems and re.search(
+            r"\b(on\s+my\s+calendar|google\s+calendar|check\s+my\s+schedule|am\s+i\s+free|schedule\s+an?\s+(?:event|meeting)|create\s+an?\s+(?:event|meeting)|add\s+to\s+my\s+calendar)\b",
+            low,
+        ):
+            return "google_calendar", cleaned
+
+        # 7. Web sourcing / research intent
         if "sourcing" in self.registry.diadems and re.search(
             r"\b(research\s+online|search\s+the\s+web\s+for|web\s+search\s+for|look\s+up\s+online)\b", low
         ):

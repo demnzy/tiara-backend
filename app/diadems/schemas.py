@@ -118,6 +118,30 @@ DIADEM_CATALOG: dict[str, dict[str, Any]] = {
             field("max_results", "Max Sources per Query", placeholder="5", default="5"),
         ],
     },
+    "google_calendar": {
+        "display_name": "Google Calendar",
+        "category": "Productivity",
+        "icon_key": "calendar_sync",
+        "accent_hex": "#A81C4B",
+        "default_autonomy": "auto_act",
+        "config_schema": [
+            field(
+                "client_secret_json",
+                "Google OAuth client_secret.json",
+                secret=True,
+                placeholder='{"web":{"client_id":"...","client_secret":"..."}}',
+                required=True,
+                helper="Paste your Google Cloud OAuth Client JSON, save, then click Connect Google Calendar.",
+            ),
+            field(
+                "calendar_id",
+                "Calendar ID",
+                placeholder="primary",
+                default="primary",
+                helper="Leave as 'primary' for your main Google Calendar.",
+            ),
+        ],
+    },
     "daily_briefing": {
         "display_name": "Morning Briefing",
         "category": "Productivity",

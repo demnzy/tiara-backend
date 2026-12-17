@@ -1,0 +1,13 @@
+name: google_calendar
+version: "1.0.0"
+type: python
+entrypoint: "app.diadems.builtin.google_calendar.plugin:GoogleCalendarDiadem"
+description: "Native Google Calendar integration for reading your schedule, checking availability, and creating events via OAuth2."
+enabled_by_default: true
+tools:
+  list_events:
+    default_tier: auto_act
+  check_availability:
+    default_tier: auto_act
+  create_event:
+    default_tier: auto_act

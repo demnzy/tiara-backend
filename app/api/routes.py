@@ -6,7 +6,7 @@ import json
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, Header, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect, status
-from fastapi.responses import PlainTextResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -512,6 +512,142 @@ async def delete_custom_diadem(
         return {"deleted": True, "name": name}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/diadems/google_calendar/oauth/start")
+async def google_calendar_oauth_start(
+    request: Request,
+    _owner: str = Depends(require_owner),
+):
+    """Build the Google OAuth2 consent URL using the saved encrypted client_secret.json."""
+    from urllib.parse import urlencode
+    import jwt
+
+    from app.diadems.builtin.google_calendar.plugin import (
+        GOOGLE_AUTH_URL,
+        GOOGLE_CALENDAR_SCOPE,
+        parse_google_client_secret,
+    )
+
+    registry = request.app.state.registry
+    settings = request.app.state.settings
+    vals = registry._decrypted_values("google_calendar")
+    raw_secret = (vals.get("client_secret_json") or "").strip()
+    if not raw_secret:
+        raise HTTPException(
+            status_code=400,
+            detail="Paste and save your Google OAuth client_secret.json in Google Calendar setup first.",
+        )
+    try:
+        client_id, _ = parse_google_client_secret(raw_secret)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # Respect X-Forwarded-Proto behind Coolify/Traefik HTTPS proxy
+    proto = request.headers.get("x-forwarded-proto") or request.url.scheme
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
+    redirect_uri = f"{proto}://{host}/v1/diadems/google_calendar/oauth/callback"
+
+    state = jwt.encode(
+        {"purpose": "gcal_oauth", "redirect_uri": redirect_uri},
+        settings.jwt_secret_key,
+        algorithm=settings.jwt_algorithm,
+    )
+    params = {
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": GOOGLE_CALENDAR_SCOPE,
+        "access_type": "offline",
+        "prompt": "consent",
+        "state": state,
+    }
+    return {"auth_url": f"{GOOGLE_AUTH_URL}?{urlencode(params)}", "redirect_uri": redirect_uri}
+
+
+@router.get("/diadems/google_calendar/oauth/callback", response_class=HTMLResponse)
+async def google_calendar_oauth_callback(
+    request: Request,
+    code: str | None = None,
+    state: str | None = None,
+    error: str | None = None,
+    db: AsyncSession = Depends(get_db),
+):
+    """Exchange Google OAuth authorization code for a refresh_token and persist encrypted in Postgres."""
+    import httpx
+    import jwt
+
+    from app.diadems.builtin.google_calendar.plugin import (
+        GOOGLE_TOKEN_URL,
+        parse_google_client_secret,
+    )
+
+    if error:
+        return HTMLResponse(f"<h2>Google Calendar authorization cancelled: {error}</h2>", status_code=400)
+    if not code or not state:
+        return HTMLResponse("<h2>Missing authorization code or state.</h2>", status_code=400)
+
+    settings = request.app.state.settings
+    registry = request.app.state.registry
+    try:
+        claims = jwt.decode(state, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm])
+        if claims.get("purpose") != "gcal_oauth":
+            raise ValueError("Invalid OAuth state")
+        redirect_uri = str(claims["redirect_uri"])
+    except Exception as exc:
+        return HTMLResponse(f"<h2>Invalid OAuth state: {exc}</h2>", status_code=400)
+
+    vals = registry._decrypted_values("google_calendar")
+    raw_secret = (vals.get("client_secret_json") or "").strip()
+    try:
+        client_id, client_secret = parse_google_client_secret(raw_secret)
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(
+                GOOGLE_TOKEN_URL,
+                data={
+                    "code": code,
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "redirect_uri": redirect_uri,
+                    "grant_type": "authorization_code",
+                },
+            )
+            if resp.status_code >= 400:
+                return HTMLResponse(f"<h2>Token exchange failed: {resp.text}</h2>", status_code=400)
+            tok_data = resp.json()
+            refresh_token = str(tok_data.get("refresh_token") or "").strip()
+            if not refresh_token:
+                return HTMLResponse(
+                    "<h2>Google did not return a refresh_token. Try disconnecting Tiara in your Google Account permissions and re-authorizing.</h2>",
+                    status_code=400,
+                )
+        # Persist encrypted refresh_token alongside existing google_calendar config
+        from app.diadems.secrets import encrypt_secret
+        from app.db.models import DiademConfig
+
+        res = await db.execute(select(DiademConfig).where(DiademConfig.name == "google_calendar"))
+        row = res.scalar_one_or_none()
+        sjson = dict(row.settings_json or {}) if row else {}
+        stored_vals = dict(sjson.get("values") or {})
+        stored_vals["refresh_token"] = encrypt_secret(refresh_token, settings.jwt_secret_key)
+        sjson["values"] = stored_vals
+        if row is None:
+            row = DiademConfig(name="google_calendar", diadem_type="python", enabled=True, settings_json=sjson)
+            db.add(row)
+        else:
+            row.settings_json = sjson
+        registry._settings_cache["google_calendar"] = sjson
+        await db.commit()
+    except Exception as exc:
+        return HTMLResponse(f"<h2>Google Calendar setup error: {exc}</h2>", status_code=500)
+
+    return HTMLResponse(
+        """<!doctype html><html><body style="font-family:system-ui;background:#0D0A0C;color:#FAF6F8;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;">
+        <div style="text-align:center;max-width:420px;padding:32px;border:1px solid #3A202D;border-radius:18px;background:#160F14;">
+          <h2 style="color:#E94B7F;margin:0 0 12px;">Google Calendar Connected</h2>
+          <p style="opacity:0.8;line-height:1.5;">Your encrypted refresh token is saved in Tiara's database. You can close this tab and tap <b>Test Connection</b> in Diadem Studio.</p>
+        </div></body></html>"""
+    )
 
 
 @router.post("/diadems/{diadem_name}/tools/{tool_name}")

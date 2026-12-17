@@ -400,6 +400,34 @@ class DiademRegistry:
             except Exception as exc:
                 return done(False, f"Could not reach {host}:993 ({exc.__class__.__name__}).")
 
+        # 2b. Google Calendar live OAuth2 + Calendar API v3 probe
+        if name == "google_calendar":
+            raw_secret = vals.get("client_secret_json", "").strip()
+            refresh_tok = vals.get("refresh_token", "").strip()
+            cal_id = vals.get("calendar_id", "").strip() or "primary"
+            if not raw_secret:
+                return done(False, "Paste your Google OAuth client_secret.json first.")
+            if not refresh_tok:
+                return done(False, "Saved client_secret.json — now click 'Connect Google Calendar' to sign in once.")
+            try:
+                from app.diadems.builtin.google_calendar.plugin import (
+                    GOOGLE_CALENDAR_API,
+                    fetch_access_token,
+                )
+
+                access_tok = await fetch_access_token(raw_secret, refresh_tok)
+                async with httpx.AsyncClient(timeout=8.0) as client:
+                    resp = await client.get(
+                        f"{GOOGLE_CALENDAR_API}/calendars/{cal_id}",
+                        headers={"Authorization": f"Bearer {access_tok}"},
+                    )
+                if resp.status_code < 400:
+                    cal_summary = resp.json().get("summary") or cal_id
+                    return done(True, f"Google Calendar connected ({cal_summary}).")
+                return done(False, f"Google Calendar API returned HTTP {resp.status_code}.")
+            except Exception as exc:
+                return done(False, f"Google Calendar auth failed: {exc}")
+
         # 3. MCP Bridges (HTTP/SSE or stdio)
         if diadem.diadem_type == "mcp":
             manifest = self.manifests.get(name, {})
