@@ -173,6 +173,22 @@ class DiademConfig(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
 
 
+class SignalWatch(Base):
+    """Persistent 24/7 Signal Sniper watch targets (URLs or live web search queries)."""
+
+    __tablename__ = "signal_watches"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    name: Mapped[str] = mapped_column(String(180))
+    target: Mapped[str] = mapped_column(Text)
+    mode: Mapped[str] = mapped_column(String(16), default="url")  # url | search
+    last_hash: Mapped[str] = mapped_column(String(64), default="")
+    last_snapshot: Mapped[str] = mapped_column(Text, default="")
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
 class MessageLog(Base):
     __tablename__ = "messages_log"
 

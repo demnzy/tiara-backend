@@ -11,3 +11,5 @@ tools:
     default_tier: draft_approve
   get_session_status:
     default_tier: auto_act
+  summarize_inbox:
+    default_tier: auto_act

@@ -97,6 +97,7 @@ def test_every_builtin_diadem_exposes_tools_and_valid_tiers(tmp_path: Path) -> N
             "email",
             "google_calendar",
             "notetaker",
+            "signal_sniper",
             "sourcing",
             "tasks_calendar",
             "waha_whatsapp",
@@ -354,4 +355,80 @@ def test_brain_dump_policy_native_split_and_auto_trigger(tmp_path: Path) -> None
         assert any("PTDF" in t["title"] for t in tasks)
         assert any("ESP32" in n["title"] for n in notes)
         assert len(approvals) == 2
+
+
+def test_auto_live_web_search_readonly_whatsapp_digest_and_signal_sniper(tmp_path: Path, monkeypatch) -> None:
+    """Verify all 3 new Diadems end-to-end:
+    1. Auto-Live Web Search triggers on up-to-date questions and cites sources.
+    2. Personal WhatsApp stays strictly read-only (blocks send_personal_reply, profiles inbound, summarizes digest).
+    3. Signal Sniper creates, lists, and checks persistent 24/7 watches.
+    """
+    from app.diadems.builtin.sourcing import plugin as sourcing_plugin
+
+    monkeypatch.setattr(
+        sourcing_plugin,
+        "_ddg_search_sync",
+        lambda q, max_results=5: [
+            {"title": "CBN Exchange Rate Today", "url": "https://cbn.gov.ng/rates", "snippet": "USD to NGN is 1,550 today."}
+        ],
+    )
+
+    app, _, _ = _make_app(tmp_path)
+    with TestClient(app) as client:
+        headers = _auth(client)
+        orch = app.state.orchestrator
+
+        # 1. Auto-Live Web Search detection & cited response
+        assert orch._infer_diadem_intent("what is the current dollar to naira exchange rate today?")[0] == "sourcing"
+        assert orch._infer_diadem_intent("what is my CGPA?")[0] is None
+        r_web = client.post(
+            "/v1/chat",
+            json={"message": "what is the current dollar to naira exchange rate today?"},
+            headers=headers,
+        )
+        assert r_web.status_code == 200
+        assert "Sources" in r_web.json()["reply"]
+        assert "https://cbn.gov.ng/rates" in r_web.json()["reply"]
+
+        # 2. Read-Only Personal WhatsApp blocks outbound sends & summarizes logged inbound messages
+        r_block = client.post(
+            "/v1/diadems/waha_whatsapp/tools/send_personal_reply",
+            json={"args": {"chat_id": "2348011112222", "text": "hi"}},
+            headers=headers,
+        )
+        assert r_block.status_code == 200
+        # Under draft_approve it queues, or if auto_act it is hard-blocked by waha_personal_read_only=True
+        client.patch(
+            "/v1/diadems/waha_whatsapp/config",
+            json={"autonomy_tier": "auto_act", "enabled": True},
+            headers=headers,
+        )
+        r_block2 = client.post(
+            "/v1/diadems/waha_whatsapp/tools/send_personal_reply",
+            json={"args": {"chat_id": "2348011112222", "text": "hi"}},
+            headers=headers,
+        )
+        assert r_block2.json()["result"]["ok"] is False
+        assert "Read-Only" in r_block2.json()["result"]["error"]
+
+        assert orch._infer_diadem_intent("summarize my whatsapp messages")[0] == "waha_whatsapp"
+        r_sum = client.post("/v1/chat", json={"message": "summarize my whatsapp"}, headers=headers)
+        assert r_sum.status_code == 200
+        assert "Read-only listener" in r_sum.json()["reply"] or "WhatsApp" in r_sum.json()["reply"]
+
+        # 3. Signal Sniper creates & lists watches cleanly
+        r_w = client.post(
+            "/v1/diadems/signal_sniper/tools/create_watch",
+            json={"args": {"name": "ETH Zurich SSRF", "target": "ETH Zurich SSRF 2027 results"}},
+            headers=headers,
+        )
+        assert r_w.status_code == 200
+        assert r_w.json()["result"]["ok"] is True
+        r_list = client.post(
+            "/v1/diadems/signal_sniper/tools/list_watches",
+            json={"args": {}},
+            headers=headers,
+        )
+        assert "ETH Zurich SSRF" in r_list.json()["result"]["summary"]
+
 

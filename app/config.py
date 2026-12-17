@@ -49,8 +49,9 @@ class Settings(BaseSettings):
     waha_tiara_session: str = "default"
     waha_webhook_secret: str = "dev-waha-hmac-secret"
 
-    # Optional Personal WhatsApp WAHA Core endpoint (disabled by default via empty URL)
+    # Optional Personal WhatsApp WAHA Core endpoint (strictly listen-only by default — zero outbound sending)
     waha_personal_enabled: bool = False
+    waha_personal_read_only: bool = True
     waha_personal_url: str = ""
     waha_personal_api_key: str = ""
     waha_personal_session: str = "default"

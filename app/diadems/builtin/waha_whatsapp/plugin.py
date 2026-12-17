@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import asyncio
 import time
 from typing import Any
 
 import httpx
+from sqlalchemy import select
 
+from app.db.models import MessageLog
 from app.diadems.base import BaseDiadem, DiademContext, ToolResult, ToolSpec
 
 
@@ -52,6 +55,19 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                 description="Check WAHA session connection status ('tiara' or 'personal').",
                 input_schema={"type": "object", "properties": {"endpoint": {"type": "string"}}},
                 default_tier=self.get_tool_default_tier("get_session_status"),
+            ),
+            ToolSpec(
+                diadem_name=self.name,
+                name="summarize_inbox",
+                description="Read-only intelligence digest of recent inbound personal WhatsApp messages (urgent, action-needed, social/group TL;DR) without ever sending any reply.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "hours": {"type": "integer", "description": "Lookback window in hours (default 24)."},
+                        "limit": {"type": "integer", "description": "Max messages to inspect (default 50)."},
+                    },
+                },
+                default_tier=self.get_tool_default_tier("summarize_inbox"),
             ),
         ]
 
@@ -114,6 +130,11 @@ class WAHAWhatsAppDiadem(BaseDiadem):
             return await self._send_waha_text("tiara", chat_id, text, ctx, simulate_typing=False)
 
         if tool_name == "send_personal_reply":
+            if ctx.settings.waha_personal_read_only:
+                return ToolResult(
+                    ok=False,
+                    error="Personal WhatsApp is locked in safe Read-Only mode (zero outbound sending). Only inbound profiling & summaries are permitted.",
+                )
             if not self._check_personal_rate_limit(ctx.settings.waha_personal_max_replies_per_hour):
                 return ToolResult(ok=False, error="Personal WAHA hourly rate limit reached.")
             chat_id = str(args.get("chat_id", ""))
@@ -122,6 +143,55 @@ class WAHAWhatsAppDiadem(BaseDiadem):
             if res.ok:
                 self._personal_sent_timestamps.append(time.monotonic())
             return res
+
+        if tool_name == "summarize_inbox":
+            hours = max(1, min(168, int(args.get("hours", 24))))
+            limit = max(5, min(100, int(args.get("limit", 50))))
+            since = datetime.now(timezone.utc) - timedelta(hours=hours)
+            rows = (
+                await ctx.db.execute(
+                    select(MessageLog)
+                    .where(
+                        MessageLog.channel == "waha_personal",
+                        MessageLog.direction == "inbound",
+                        MessageLog.created_at >= since,
+                    )
+                    .order_by(MessageLog.created_at.desc())
+                    .limit(limit)
+                )
+            ).scalars().all()
+            if not rows:
+                return ToolResult(
+                    ok=True,
+                    data={"count": 0, "hours": hours},
+                    summary=f"No inbound personal WhatsApp messages logged in the last {hours}h. (Read-only listener active — zero messages sent.)",
+                )
+
+            transcript = "\n".join(
+                f"- [{m.created_at.strftime('%H:%M') if m.created_at else '--:--'}] {m.sender}: {m.content[:240]}"
+                for m in reversed(rows)
+            )
+            sys_p = (
+                f"You are Tiara, {ctx.settings.owner_name}'s WhatsApp Intelligence Profiler (STRICTLY READ-ONLY).\n"
+                "Summarize these inbound WhatsApp messages into crisp English Markdown with 3 sections:\n"
+                "### Urgent / Action Needed\n### Open Loops & Follow-ups\n### Casual & Group TL;DR\n"
+                "Be concise, highlight senders and deadlines, and never invent messages not listed."
+            )
+            try:
+                digest = await ctx.llm.chat(
+                    messages=[{"role": "system", "content": sys_p}, {"role": "user", "content": transcript}],
+                    role="agent",
+                    temperature=0.2,
+                    max_tokens=360,
+                )
+            except Exception:
+                digest = f"### Inbound WhatsApp Messages ({len(rows)} in last {hours}h)\n" + transcript
+
+            return ToolResult(
+                ok=True,
+                data={"count": len(rows), "hours": hours, "digest": digest},
+                summary=digest,
+            )
 
         if tool_name == "get_session_status":
             endpoint = str(args.get("endpoint", "tiara"))

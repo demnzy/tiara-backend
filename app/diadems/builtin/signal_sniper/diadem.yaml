@@ -1,0 +1,15 @@
+name: signal_sniper
+version: "1.0.0"
+type: python
+entrypoint: "app.diadems.builtin.signal_sniper.plugin:SignalSniperDiadem"
+description: "24/7 autonomous web & scholarship/release watcher that diffs live pages or queries and alerts you only when something changes."
+enabled_by_default: true
+tools:
+  create_watch:
+    default_tier: auto_act
+  list_watches:
+    default_tier: auto_act
+  check_watches_now:
+    default_tier: auto_act
+  remove_watch:
+    default_tier: draft_approve

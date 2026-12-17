@@ -86,6 +86,22 @@ async def nightly_memory_consolidation(ctx: dict) -> int:
     return created
 
 
+async def run_signal_sniper_checks(ctx: dict) -> int:
+    """Poll all active 24/7 Signal Sniper watches and alert Tobi on WAHA if any page/query changed."""
+    settings = get_settings()
+    async with get_session_factory()() as db:
+        dctx = DiademContext(db=db, memory=ctx["memory"], llm=ctx["llm"], settings=settings)
+        sniper = ctx["registry"].diadems.get("signal_sniper")
+        waha = ctx["registry"].diadems.get("waha_whatsapp")
+        if sniper is None:
+            return 0
+        res = await sniper.execute_tool("check_watches_now", {}, dctx)
+        changed = (res.data or {}).get("changed") or []
+        if changed and waha is not None and settings.owner_phone_e164:
+            await waha.execute_tool("send_owner_message", {"text": res.summary}, dctx)
+        return len(changed)
+
+
 async def startup(ctx: dict) -> None:
     await init_db()
     settings = get_settings()
@@ -97,11 +113,12 @@ async def startup(ctx: dict) -> None:
 
 
 class WorkerSettings:
-    functions = [send_due_task_reminders, run_daily_briefing, nightly_memory_consolidation]
+    functions = [send_due_task_reminders, run_daily_briefing, nightly_memory_consolidation, run_signal_sniper_checks]
     cron_jobs = [
         cron(send_due_task_reminders, minute={0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55}),
         cron(run_daily_briefing, hour={7}, minute={30}),
         cron(nightly_memory_consolidation, hour={2}, minute={0}),
+        cron(run_signal_sniper_checks, hour={0, 6, 12, 18}, minute={10}),
     ]
     on_startup = startup
     redis_settings = RedisSettings.from_dsn(get_settings().redis_url)

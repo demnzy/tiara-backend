@@ -118,6 +118,14 @@ DIADEM_CATALOG: dict[str, dict[str, Any]] = {
             field("max_results", "Max Sources per Query", placeholder="5", default="5"),
         ],
     },
+    "signal_sniper": {
+        "display_name": "Signal Sniper",
+        "category": "Research",
+        "icon_key": "globe",
+        "accent_hex": "#A81C4B",
+        "default_autonomy": "auto_act",
+        "config_schema": [],
+    },
     "brain_dump": {
         "display_name": "Brain Dump",
         "category": "Productivity",

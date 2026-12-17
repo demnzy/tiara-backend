@@ -26,6 +26,11 @@ _SLASH_CMD_RE = re.compile(r"(?:^|\s)/([a-z0-9_]+)\b", re.IGNORECASE)
 _EMAIL_ADDR_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _RETRY_RE = re.compile(r"(?i)^(?:try\s+again|retry|redo|do\s+(?:it|that)\s+again|send\s+(?:it|that)\s+again)[.!?]*$")
+_LIVE_WEB_RE = re.compile(
+    r"(?i)\b(latest|today|right\s+now|currently|current\s+(?:price|rate|weather|news|version|score|ceo|president)|"
+    r"exchange\s+rate|dollar\s+to\s+naira|usd\s+to\s+ngn|who\s+won|news\s+about|recent\s+news|"
+    r"search\s+(?:the\s+web|online|google)|look\s+up\s+online|web\s+search|research\s+online)\b"
+)
 
 _SLASH_ALIASES: dict[str, str] = {
     "tasks": "tasks_calendar",
@@ -40,11 +45,16 @@ _SLASH_ALIASES: dict[str, str] = {
     "waha_whatsapp": "waha_whatsapp",
     "email": "email",
     "sourcing": "sourcing",
+    "web": "sourcing",
+    "search": "sourcing",
     "calendar": "google_calendar",
     "gcal": "google_calendar",
     "google_calendar": "google_calendar",
     "dump": "brain_dump",
     "brain_dump": "brain_dump",
+    "watch": "signal_sniper",
+    "sniper": "signal_sniper",
+    "signal_sniper": "signal_sniper",
 }
 
 _UI_WORKSPACES: dict[str, str] = {
@@ -174,11 +184,25 @@ class TiaraOrchestrator:
         ):
             return "google_calendar", cleaned
 
-        # 7. Web sourcing / research intent
-        if "sourcing" in self.registry.diadems and re.search(
-            r"\b(research\s+online|search\s+the\s+web\s+for|web\s+search\s+for|look\s+up\s+online)\b", low
+        # 6b. Read-Only Personal WhatsApp Digest intent
+        if "waha_whatsapp" in self.registry.diadems and re.search(
+            r"\b(summarize\s+my\s+whatsapp|whatsapp\s+(?:summary|digest|messages?|inbox)|any\s+urgent\s+whatsapp)\b",
+            low,
         ):
-            return "sourcing", cleaned
+            return "waha_whatsapp", "summarize_inbox"
+
+        # 6c. Signal Sniper 24/7 Watch intent
+        if "signal_sniper" in self.registry.diadems and re.search(
+            r"\b(watch\s+https?://|monitor\s+https?://|signal\s+sniper|check\s+my\s+watches|list\s+my\s+watches|my\s+watches)\b",
+            low,
+        ):
+            return "signal_sniper", cleaned
+
+        # 7. Auto-Live Web Search / Sourcing intent (up-to-date / real-time queries)
+        if "sourcing" in self.registry.diadems and _LIVE_WEB_RE.search(cleaned):
+            # Don't hijack personal memory queries like "what is my schedule today"
+            if not re.search(r"\b(my\s+(?:tasks?|notes?|calendar|schedule|briefing|emails?|cgpa|profile))\b", low):
+                return "sourcing", cleaned
 
         return None, cleaned
 
@@ -328,6 +352,25 @@ class TiaraOrchestrator:
             db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=res["reply"]))
             await db.commit()
             return res
+
+        if slash_diadem == "sourcing" and slash_body:
+            res = await self._execute_live_web_search(db=db, query=slash_body, ctx=ctx)
+            db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=res["reply"]))
+            await db.commit()
+            return res
+
+        if slash_diadem == "waha_whatsapp" and re.search(r"\b(summary|summarize|summarize_inbox|digest|inbox|unread)\b", slash_body, re.IGNORECASE):
+            outcome = await self.registry.execute_with_policy(
+                full_tool_name="waha_whatsapp.summarize_inbox",
+                args={"hours": 24, "limit": 50},
+                ctx=ctx,
+                is_owner_initiated=True,
+            )
+            res_obj = outcome.get("result") if isinstance(outcome.get("result"), dict) else {}
+            reply = str(res_obj.get("summary") or "Checked your WhatsApp inbox.")
+            db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=reply))
+            await db.commit()
+            return {"reply": reply, "learned_fact_key": None, "tool_result": outcome}
 
         if slash_diadem and slash_diadem in self.registry.diadems:
             mem_block = await self.memory.build_context_block(db, query=slash_body or slash_diadem)
@@ -546,6 +589,77 @@ class TiaraOrchestrator:
             "learned_fact_key": learned_fact_key,
             "tool_result": tool_result,
             "diadem_action": diadem_action,
+        }
+
+    async def _execute_live_web_search(
+        self,
+        db: AsyncSession,
+        query: str,
+        ctx: DiademContext,
+    ) -> dict[str, Any]:
+        """Run live DuckDuckGo web search and synthesize a grounded, cited English answer."""
+        diadem = self.registry.diadems.get("sourcing")
+        if diadem is None:
+            return {"reply": "Web Sourcing Diadem is disabled.", "learned_fact_key": None}
+
+        search_res = await diadem.execute_tool("web_search", {"query": query, "max_results": 5}, ctx)
+        if not search_res.ok:
+            return {"reply": f"Live web search failed: {search_res.error}", "learned_fact_key": None}
+
+        results = (search_res.data or {}).get("results") or []
+        if not results:
+            return {"reply": f"I searched the live web for **{query}**, but didn't find matching results.", "learned_fact_key": None}
+
+        context_lines = []
+        source_links = []
+        for idx, r in enumerate(results[:5], start=1):
+            title = str(r.get("title") or "Result").strip()
+            url = str(r.get("url") or "").strip()
+            snippet = str(r.get("snippet") or "").strip()
+            context_lines.append(f"[{idx}] {title}\nURL: {url}\nSnippet: {snippet}")
+            if url:
+                source_links.append(f"- [{title}]({url})")
+
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        sys_prompt = (
+            f"You are Tiara, {self.settings.owner_name}'s personal AI agent.\n"
+            f"Current datetime: {now_iso}.\n"
+            "Answer the user's question accurately and concisely in English using ONLY the live web search results below. "
+            "Cite facts clearly and do not fabricate numbers or dates not present in the results. Never output Chinese characters.\n\n"
+            "[LIVE_WEB_RESULTS]\n" + "\n\n".join(context_lines)
+        )
+        try:
+            answer = await self.llm.chat(
+                messages=[
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": query},
+                ],
+                role="agent",
+                temperature=0.25,
+                max_tokens=360,
+            )
+            if _CJK_RE.search(answer) and not _CJK_RE.search(query):
+                answer = await self.llm.chat(
+                    messages=[
+                        {"role": "system", "content": sys_prompt + "\nSTRICT: ENGLISH ONLY."},
+                        {"role": "user", "content": query},
+                    ],
+                    role="agent",
+                    temperature=0.1,
+                    max_tokens=360,
+                )
+        except Exception:
+            answer = "\n".join(f"- **{r.get('title')}**: {r.get('snippet')}" for r in results[:3])
+
+        sources_block = ("\n\n**Sources**\n" + "\n".join(source_links[:4])) if source_links else ""
+        reply = f"{answer.strip()}{sources_block}"
+        return {
+            "reply": reply,
+            "learned_fact_key": None,
+            "tool_result": {"status": "executed", "results_count": len(results)},
+            "diadem_action": None,
+            "ui_card": None,
+            "approval_card": None,
         }
 
     async def _execute_brain_dump(
@@ -889,6 +1003,29 @@ class TiaraOrchestrator:
             yield f"data: {json.dumps({'type': 'done', **res}, ensure_ascii=False)}\n\n"
             return
 
+        if scoped_diadem == "sourcing" and user_prompt:
+            yield f"data: {json.dumps({'type': 'tool_start', 'diadem': 'sourcing', 'tool': 'web_search'}, ensure_ascii=False)}\n\n"
+            res = await self._execute_live_web_search(db=db, query=user_prompt, ctx=ctx)
+            db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=res["reply"]))
+            await db.commit()
+            yield f"data: {json.dumps({'type': 'done', **res}, ensure_ascii=False)}\n\n"
+            return
+
+        if scoped_diadem == "waha_whatsapp" and re.search(r"\b(summary|summarize|summarize_inbox|digest|inbox|unread)\b", user_prompt, re.IGNORECASE):
+            yield f"data: {json.dumps({'type': 'tool_start', 'diadem': 'waha_whatsapp', 'tool': 'summarize_inbox'}, ensure_ascii=False)}\n\n"
+            outcome = await self.registry.execute_with_policy(
+                full_tool_name="waha_whatsapp.summarize_inbox",
+                args={"hours": 24, "limit": 50},
+                ctx=ctx,
+                is_owner_initiated=True,
+            )
+            res_obj = outcome.get("result") if isinstance(outcome.get("result"), dict) else {}
+            reply = str(res_obj.get("summary") or "Checked your WhatsApp inbox.")
+            db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=reply))
+            await db.commit()
+            yield f"data: {json.dumps({'type': 'done', 'reply': reply, 'learned_fact_key': None, 'tool_result': outcome}, ensure_ascii=False)}\n\n"
+            return
+
         if scoped_diadem == "daily_briefing":
             res = await self.handle_owner_message(db=db, text=cleaned, channel=channel, history=history)
             yield f"data: {json.dumps({'type': 'done', **res}, ensure_ascii=False)}\n\n"
@@ -1156,6 +1293,10 @@ class TiaraOrchestrator:
 
         db.add(MessageLog(contact_id=contact.id, channel=channel, direction="inbound", sender=contact.name, content=text))
         await db.commit()
+
+        # Safe Read-Only Listen Mode: profile & store inbound messages ONLY — never draft or send!
+        if channel == "waha_personal" and self.settings.waha_personal_read_only:
+            return {"contact": contact.name, "mode": "read_only_profiled", "logged": True}
 
         mem_block = await self.memory.build_context_block(db, query=text, contact_id=contact.id)
         proxy_sys = (
