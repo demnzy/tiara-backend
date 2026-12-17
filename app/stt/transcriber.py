@@ -59,9 +59,20 @@ class LazyWhisperTranscriber:
     def _transcribe_sync(self, audio_path: Path) -> str:
         model = self._load_sync()
         wav_path = self._to_wav_16k(audio_path)
+        prompt = (
+            f"Tiara, {self.settings.owner_name}, Minna, Abuja, Lagos, FUTMinna, Nigeria, "
+            "PyTorch, ESP32, Diadem, WhatsApp, email, Google Calendar, PTDF, ETH Zurich."
+        )
         try:
             audio_input: Any = self._read_wav_float32(wav_path) if wav_path.suffix == ".wav" else str(wav_path)
-            segments, _ = model.transcribe(audio_input, beam_size=1, vad_filter=False)
+            segments, _ = model.transcribe(
+                audio_input,
+                language="en",
+                beam_size=3,
+                vad_filter=False,
+                initial_prompt=prompt,
+                condition_on_previous_text=False,
+            )
             return " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
         finally:
             if wav_path != audio_path:

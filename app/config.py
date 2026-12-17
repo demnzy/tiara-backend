@@ -37,10 +37,10 @@ class Settings(BaseSettings):
     agent_model_name: str = "tiara-agent"
     llm_timeout_seconds: float = 120.0
 
-    # Local Embeddings & Lazy STT
+    # Local Embeddings & Lazy STT (16GB m7i.xlarge comfortably runs Whisper `small` int8 ~280MB)
     embedding_model_name: str = "BAAI/bge-small-en-v1.5"
     embedding_dim: int = 384
-    whisper_model_size: str = "tiny"
+    whisper_model_size: str = "small"
     whisper_idle_unload_seconds: int = 300
 
     # Multi-Endpoint Free WAHA Core WhatsApp Gateway
