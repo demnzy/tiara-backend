@@ -474,7 +474,11 @@ class DiademRegistry:
         if diadem.diadem_type == "python":
             try:
                 tools_list = [
-                    {"name": t.name, "description": t.description, "default_tier": t.default_tier.value}
+                    {
+                        "name": t.name,
+                        "description": t.description,
+                        "default_tier": getattr(t.default_tier, "value", str(t.default_tier)),
+                    }
                     for t in await diadem.get_tools()
                 ]
             except Exception:
@@ -579,13 +583,16 @@ class DiademRegistry:
             return {"status": "disabled", "error": f"Diadem {diadem_name!r} is disabled."}
 
         diadem = self.diadems[diadem_name]
+        tool_manifest_tier = diadem.get_tool_default_tier(tool_name)
         sjson = self._settings_cache.get(diadem_name) or {}
         override_tier = sjson.get("autonomy_tier")
-        default_tier = (
-            AutonomyTier(override_tier)
-            if override_tier in ("auto_act", "draft_approve", "escalate")
-            else diadem.get_tool_default_tier(tool_name)
-        )
+        # Preserve read-only `auto_act` tools (e.g. email.list_unread) even when Diadem defaults to draft_approve
+        if tool_manifest_tier == "auto_act" and override_tier != "escalate":
+            default_tier = AutonomyTier.AUTO_ACT
+        elif override_tier in ("auto_act", "draft_approve", "escalate"):
+            default_tier = AutonomyTier(override_tier)
+        else:
+            default_tier = tool_manifest_tier
         decision = self.policy.evaluate(
             tool_default_tier=default_tier,
             content_text=draft_text or str(args),

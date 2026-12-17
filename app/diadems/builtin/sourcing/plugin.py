@@ -86,9 +86,12 @@ class SourcingDiadem(BaseDiadem):
             url = str(args.get("url", "")).strip()
             if not url.startswith(("http://", "https://")):
                 return ToolResult(ok=False, error="Valid http(s) `url` is required.")
-            async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-                resp = await client.get(url, headers={"User-Agent": "ProjectTiara/1.0"})
-                resp.raise_for_status()
+            try:
+                async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+                    resp = await client.get(url, headers={"User-Agent": "ProjectTiara/1.0"})
+                    resp.raise_for_status()
+            except Exception as exc:
+                return ToolResult(ok=False, error=f"Failed to fetch {url}: {exc}")
             cleaned = _extract_clean_text(resp.text)[:6000]
             return ToolResult(ok=True, data={"url": url, "text": cleaned}, summary=f"Extracted {len(cleaned)} chars from {url}.")
 

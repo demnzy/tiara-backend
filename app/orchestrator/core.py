@@ -22,6 +22,9 @@ _APPROVAL_CMD_RE = re.compile(
     r"(?i)^(approve|reject|edit)\s+([a-f0-9]{6})(?:[:\s]+(.+))?$"
 )
 _SLASH_CMD_RE = re.compile(r"(?:^|\s)/([a-z0-9_]+)\b", re.IGNORECASE)
+_EMAIL_ADDR_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_RETRY_RE = re.compile(r"(?i)^(?:try\s+again|retry|redo|do\s+(?:it|that)\s+again|send\s+(?:it|that)\s+again)[.!?]*$")
 
 _SLASH_ALIASES: dict[str, str] = {
     "tasks": "tasks_calendar",
@@ -58,7 +61,8 @@ TOOL_ROUTER_SYSTEM_PROMPT = (
 ASSISTANT_SYSTEM_PROMPT = (
     "[MODE: assistant]\n"
     "You are Tiara, {owner_name}'s programmatic personal AI agent and chief of staff. "
-    "Provide thorough, accurate, well-structured answers grounded in [CORE_DOSSIER] and [LIVE_MEMORY_UPDATES]."
+    "Provide thorough, accurate, well-structured answers grounded in [CORE_DOSSIER] and [LIVE_MEMORY_UPDATES]. "
+    "Always respond strictly in English (or Nigerian Pidgin only if requested). Never output Chinese characters."
 )
 
 
@@ -87,6 +91,66 @@ class TiaraOrchestrator:
                 stripped = re.sub(r"\s{2,}", " ", stripped)
                 return resolved, stripped
         return active_diadem, text
+
+    def _infer_diadem_intent(
+        self, text: str, history: list[dict[str, str]] | None = None
+    ) -> tuple[str | None, str]:
+        """Automatically infer which Diadem to invoke from natural language (even without `/`),
+        and resolve short retry turns like 'TRY AGAIN' back to the previous user request."""
+        cleaned = text.strip()
+
+        # 1. Handle follow-up retries ("TRY AGAIN", "retry", "redo") using the last user turn
+        if _RETRY_RE.match(cleaned) and history:
+            prev_user = next(
+                (m["content"].strip() for m in reversed(history) if m.get("role") == "user" and m.get("content", "").strip() != cleaned),
+                None,
+            )
+            if prev_user:
+                d_prev, p_prev = self._extract_slash_diadem(prev_user)
+                if d_prev:
+                    return d_prev, p_prev or prev_user
+                d_inf, p_inf = self._infer_diadem_intent(prev_user, history=None)
+                if d_inf:
+                    return d_inf, p_inf
+
+        low = cleaned.lower()
+
+        # 2. Email intent (contains an email address + send/tell/draft verb, OR asks to check unread/inbox)
+        if "email" in self.registry.diadems:
+            if _EMAIL_ADDR_RE.search(cleaned) and re.search(
+                r"\b(email|mail|send|tell|draft|write|message|reply|ask|let)\b", low
+            ):
+                return "email", cleaned
+            if re.search(r"\b(unread\s+emails?|check\s+(?:my\s+)?(?:email|emails|inbox)|new\s+emails?)\b", low):
+                return "email", cleaned
+
+        # 3. Daily briefing intent
+        if "daily_briefing" in self.registry.diadems and re.search(
+            r"\b(morning\s+briefing|daily\s+briefing|give\s+me\s+(?:my\s+)?briefing)\b", low
+        ):
+            return "daily_briefing", cleaned
+
+        # 4. Notetaker / Vault intent
+        if "notetaker" in self.registry.diadems and re.search(
+            r"\b(save\s+.+\s+as\s+a\s+note|take\s+a\s+note|make\s+a\s+note|create\s+a\s+note|save\s+a\s+note|search\s+my\s+notes|find\s+my\s+notes)\b",
+            low,
+        ):
+            return "notetaker", cleaned
+
+        # 5. Tasks / Deadlines intent
+        if "tasks_calendar" in self.registry.diadems and re.search(
+            r"\b(remind\s+me\s+to|add\s+a\s+task|create\s+a\s+task|new\s+task|what\s+tasks\s+do\s+i\s+have|list\s+my\s+tasks|show\s+my\s+tasks)\b",
+            low,
+        ):
+            return "tasks_calendar", cleaned
+
+        # 6. Web sourcing / research intent
+        if "sourcing" in self.registry.diadems and re.search(
+            r"\b(research\s+online|search\s+the\s+web\s+for|web\s+search\s+for|look\s+up\s+online)\b", low
+        ):
+            return "sourcing", cleaned
+
+        return None, cleaned
 
     def _make_ctx(self, db: AsyncSession) -> DiademContext:
         return DiademContext(
@@ -472,6 +536,13 @@ class TiaraOrchestrator:
                 "ui_card": None,
                 "approval_card": None,
             }
+        # Narrow ambiguous email tools deterministically so smaller models never confuse send_email vs list_unread
+        if scoped_diadem == "email":
+            if _EMAIL_ADDR_RE.search(user_prompt):
+                raw_tools = [t for t in raw_tools if t.name == "send_email"] or raw_tools
+            elif re.search(r"\b(unread|inbox|check|list|new\s+emails?)\b", user_prompt, re.IGNORECASE):
+                raw_tools = [t for t in raw_tools if t.name == "list_unread"] or raw_tools
+
         tool_specs = [
             {
                 "tool": f"{scoped_diadem}.{t.name}",
@@ -486,10 +557,10 @@ class TiaraOrchestrator:
         sys_prompt = (
             f"You are Tiara, {self.settings.owner_name}'s personal AI agent.\n"
             f"The user invoked the `{scoped_diadem}` Diadem. Understand what they want using [CORE_DOSSIER] "
-            "and output ONLY a single valid JSON object:\n"
-            '{"tool": "<diadem>.<tool_name>", "args": {...}, "reply": "<concise 1-2 sentence confirmation>"}\n'
-            "CRITICAL: Synthesize real, rich, well-structured content in `args` (for example, if asked to save "
-            "what you know about them as a note, write a real title and detailed Markdown summary of [CORE_DOSSIER] "
+            "and output ONLY a single valid JSON object in English:\n"
+            '{"tool": "<diadem>.<tool_name>", "args": {...}, "reply": "<concise 1-2 sentence English confirmation>"}\n'
+            "CRITICAL: Respond strictly in English (never Chinese). Synthesize real, rich, well-structured content in `args` "
+            "(for example, if asked to save what you know about them as a note, write a real title and detailed Markdown summary of [CORE_DOSSIER] "
             "in `markdown_body` — NEVER copy the user's raw instruction verbatim!).\n"
             f"Available tools:\n{json.dumps(tool_specs, ensure_ascii=False)}\n"
             + (mem_block or "")
@@ -502,10 +573,22 @@ class TiaraOrchestrator:
                     {"role": "user", "content": user_prompt},
                 ],
                 role="agent",
-                temperature=0.25,
+                temperature=0.20,
                 max_tokens=360,
                 json_mode=True,
             )
+            # Guard against Qwen2.5 CJK drift on short prompts
+            if _CJK_RE.search(raw) and not _CJK_RE.search(user_prompt):
+                raw = await self.llm.chat(
+                    messages=[
+                        {"role": "system", "content": sys_prompt + "\nSTRICT RULE: Output ENGLISH ONLY. ZERO Chinese characters."},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    role="agent",
+                    temperature=0.10,
+                    max_tokens=360,
+                    json_mode=True,
+                )
             parsed = json.loads(raw)
         except Exception:
             return None
@@ -602,8 +685,10 @@ class TiaraOrchestrator:
             yield f"data: {json.dumps({'type': 'done', **res}, ensure_ascii=False)}\n\n"
             return
 
-        # Parse optional `/diadem` mention anywhere in the sentence without bypassing model understanding
+        # Parse optional `/diadem` mention OR automatically infer Diadem intent from natural language / 'TRY AGAIN'
         scoped_diadem, extracted_prompt = self._extract_slash_diadem(cleaned, active_diadem)
+        if scoped_diadem is None:
+            scoped_diadem, extracted_prompt = self._infer_diadem_intent(cleaned, history=history)
         user_prompt = extracted_prompt or (f"Help me with {scoped_diadem}." if scoped_diadem else cleaned)
 
         # Emit immediate status frame so reverse proxies & clients know SSE is alive

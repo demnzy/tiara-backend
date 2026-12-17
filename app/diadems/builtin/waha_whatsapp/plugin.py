@@ -91,13 +91,16 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                 except Exception:
                     pass
 
-            resp = await client.post(
-                f"{base_url}/api/sendText",
-                json={"session": session, "chatId": chat_id, "text": text},
-                headers=headers,
-            )
-            resp.raise_for_status()
-            data = resp.json()
+            try:
+                resp = await client.post(
+                    f"{base_url}/api/sendText",
+                    json={"session": session, "chatId": chat_id, "text": text},
+                    headers=headers,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+            except Exception as exc:
+                return ToolResult(ok=False, error=f"WAHA send failed ({endpoint}): {exc}")
         return ToolResult(ok=True, data={"endpoint": endpoint, "chat_id": chat_id, "response": data}, summary=f"Sent via {endpoint} WAHA.")
 
     async def execute_tool(
