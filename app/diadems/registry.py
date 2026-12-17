@@ -160,6 +160,10 @@ class DiademRegistry:
             elif spec.get("secret"):
                 raw = decrypt_secret(str(raw), master)
             out[key] = str(raw)
+        # Also include internal OAuth secrets (e.g. `refresh_token`) stored outside UI config_schema
+        for key, raw in stored.items():
+            if key not in out and raw:
+                out[key] = decrypt_secret(str(raw), master)
         return out
 
     def _masked_values(self, name: str) -> dict[str, str]:
