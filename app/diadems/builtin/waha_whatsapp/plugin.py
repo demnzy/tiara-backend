@@ -181,7 +181,13 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                         for ch in chats:
                             name = str(ch.get("name") or ch.get("id") or "Unknown")
                             last_msg = ch.get("lastMessage") or {}
-                            body = str(last_msg.get("body") or "").strip()
+                            raw_msg = (last_msg.get("_data") or {}).get("message") or {}
+                            body = str(
+                                last_msg.get("body")
+                                or raw_msg.get("conversation")
+                                or (raw_msg.get("extendedTextMessage") or {}).get("text")
+                                or ""
+                            ).strip()
                             if body:
                                 transcript_lines.append(f"- [recent] {name}: {body[:240]}")
                 except Exception:

@@ -426,9 +426,36 @@ def test_auto_live_web_search_readonly_whatsapp_digest_and_signal_sniper(tmp_pat
         assert "Read-Only" in r_block2.json()["result"]["error"]
 
         assert orch._infer_diadem_intent("summarize my whatsapp messages")[0] == "waha_whatsapp"
+        # Simulate real WAHA Core SHA-512 HMAC webhook delivering an inbound personal WhatsApp message
+        import hashlib
+        import hmac as _hmac
+
+        wh_payload = json.dumps(
+            {
+                "event": "message",
+                "payload": {
+                    "from": "2348099998888@c.us",
+                    "fromMe": False,
+                    "body": "Hey Tobi, please send the lab manual before 5pm today!",
+                    "_data": {"notifyName": "Dr. Bala"},
+                },
+            }
+        ).encode("utf-8")
+        app.state.settings.waha_personal_enabled = True
+        sig_512 = _hmac.new(
+            app.state.settings.waha_webhook_secret.encode("utf-8"), wh_payload, hashlib.sha512
+        ).hexdigest()
+        r_wh = client.post(
+            "/v1/webhooks/waha/personal",
+            content=wh_payload,
+            headers={"Content-Type": "application/json", "X-Webhook-Hmac": sig_512},
+        )
+        assert r_wh.status_code == 200, r_wh.text
+        assert r_wh.json()["mode"] == "read_only_profiled"
+
         r_sum = client.post("/v1/chat", json={"message": "summarize my whatsapp"}, headers=headers)
         assert r_sum.status_code == 200
-        assert "Read-only listener" in r_sum.json()["reply"] or "WhatsApp" in r_sum.json()["reply"]
+        assert "No inbound personal WhatsApp messages" not in r_sum.json()["reply"]
 
         # 3. Signal Sniper creates & lists watches cleanly
         r_w = client.post(

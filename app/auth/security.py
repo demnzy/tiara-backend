@@ -82,13 +82,15 @@ async def require_owner(
 
 
 def verify_waha_hmac(raw_body: bytes, signature_header: str | None, secret: str) -> bool:
-    """Verify WAHA X-Webhook-Hmac (HMAC-SHA256 hex digest) when a secret is configured."""
+    """Verify WAHA X-Webhook-Hmac supporting both HMAC-SHA512 (WAHA Core default) and HMAC-SHA256."""
     if not secret:
         return True
     if not signature_header:
         return False
-    provided = signature_header.strip()
-    if provided.startswith("sha256="):
-        provided = provided[7:]
-    expected = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(provided.lower(), expected.lower())
+    provided = signature_header.strip().lower()
+    for prefix in ("sha512=", "sha256="):
+        if provided.startswith(prefix):
+            provided = provided[len(prefix) :]
+    expected_512 = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha512).hexdigest()
+    expected_256 = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(provided, expected_512) or hmac.compare_digest(provided, expected_256)
