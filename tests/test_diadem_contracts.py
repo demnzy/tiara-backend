@@ -648,3 +648,76 @@ def test_signal_sniper_ignores_trivial_noise_and_alerts_on_material_change(tmp_p
         c2 = client.post("/v1/diadems/signal_sniper/tools/check_watches_now", json={"args": {}}, headers=headers)
         assert c2.status_code == 200
         assert len(c2.json()["result"]["data"]["changed"]) == 1
+
+
+def test_followup_mode_and_chained_plan_execution(tmp_path: Path) -> None:
+    """Verify `/followup` emits quick-option pills and `/plan` -> `POST /v1/plans/{id}/execute`
+    runs Policy-Native Chained Execution (auto-acting tasks/notes and queueing external writes)."""
+    app, _, fake_llm = _make_app(tmp_path)
+    with TestClient(app) as client:
+        headers = _auth(client)
+
+        # 1. /followup emits structured followup_card with quick-option pills
+        fake_llm.next_json = json.dumps(
+            {
+                "question": "Which focus should we prioritize for your ETH Zurich prep?",
+                "options": [
+                    "(Recommended) Statement of Purpose review",
+                    "Mock technical interview",
+                    "Faculty outreach emails",
+                ],
+                "context_note": "Picking one lets me build an exact step-by-step plan.",
+            }
+        )
+        rf = client.post("/v1/chat", json={"message": "/followup help me prep for ETH Zurich"}, headers=headers)
+        assert rf.status_code == 200
+        fcard = rf.json().get("followup_card")
+        assert fcard is not None
+        assert len(fcard["options"]) == 3
+
+        # 2. /plan creates a persisted AgentPlan, and /v1/plans/{id}/execute runs Policy-Native Split
+        client.patch(
+            "/v1/diadems/email/config",
+            json={"autonomy_tier": "draft_approve", "enabled": True},
+            headers=headers,
+        )
+        fake_llm.next_json = json.dumps(
+            {
+                "title": "ETH Prep Sprint",
+                "steps": [
+                    {
+                        "title": "Create SOP draft task",
+                        "diadem": "tasks_calendar",
+                        "tool": "create_task",
+                        "args": {"title": "Draft ETH Zurich SOP", "priority": "high"},
+                        "depends_on_previous": False,
+                    },
+                    {
+                        "title": "Email supervisor for LOR",
+                        "diadem": "email",
+                        "tool": "send_email",
+                        "args": {
+                            "to": "prof@futminna.edu.ng",
+                            "subject": "LOR Request",
+                            "body": "Good day Sir, kindly assist with my ETH Zurich LOR.",
+                        },
+                        "depends_on_previous": False,
+                    },
+                ],
+            }
+        )
+        rp = client.post("/v1/chat", json={"message": "/plan organize my ETH Zurich prep"}, headers=headers)
+        assert rp.status_code == 200
+        pcard = rp.json().get("plan_card")
+        assert pcard is not None
+        assert pcard["status"] == "draft"
+        assert len(pcard["steps"]) == 2
+
+        re_exec = client.post(f"/v1/plans/{pcard['id']}/execute", headers=headers)
+        assert re_exec.status_code == 200
+        exec_body = re_exec.json()
+        assert exec_body["plan"]["status"] == "completed"
+        assert len(exec_body["approval_cards"]) == 1
+        assert exec_body["approval_cards"][0]["tool_name"] == "send_email"
+        tasks = client.get("/v1/tasks", headers=headers).json()
+        assert any("Draft ETH Zurich SOP" in t["title"] for t in tasks)

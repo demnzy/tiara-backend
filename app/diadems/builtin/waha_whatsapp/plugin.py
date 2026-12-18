@@ -211,20 +211,35 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                     or low.endswith("@newsletter")
                 )
 
-            transcript_lines: list[str] = []
-            seen_snippets: set[str] = set()
+            def _clean_trim(text: str, max_len: int = 240) -> str:
+                s = " ".join((text or "").split()).strip()
+                if len(s) <= max_len:
+                    return s
+                cut = s[:max_len]
+                # Prefer ending at a clean sentence boundary if reasonably near the end
+                for sep in (". ", "! ", "? "):
+                    pos = cut.rfind(sep)
+                    if pos >= max_len // 2:
+                        return cut[: pos + 1].strip()
+                # Otherwise cut at the last full word (never mid-word like "Please " or "No")
+                if " " in cut:
+                    cut = cut.rsplit(" ", 1)[0]
+                return cut.rstrip(" ,;:-") + "…"
+
+            raw_items: list[dict[str, str]] = []
+            seen_exact: set[str] = set()
             for m in reversed(rows):
                 if _is_noise_jid(m.sender or ""):
                     continue
-                clean_body = " ".join((m.content or "").split())[:260]
+                clean_body = _clean_trim(m.content or "", 260)
                 if not clean_body:
                     continue
                 sig = f"{(m.sender or '').lower()}::{clean_body[:80].lower()}"
-                if sig in seen_snippets:
+                if sig in seen_exact:
                     continue
-                seen_snippets.add(sig)
+                seen_exact.add(sig)
                 ts = m.created_at.strftime("%H:%M") if m.created_at else "--:--"
-                transcript_lines.append(f'- [{ts}] {m.sender}: "{clean_body}"')
+                raw_items.append({"kind": "DM", "sender": str(m.sender or "Unknown"), "time": ts, "body": clean_body})
 
             # Always also pull live read-only chat overview from WAHA so recent DMs & Groups
             # appear even when only a few webhook events have arrived since pairing.
@@ -239,7 +254,6 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                             params={"limit": 15},
                             headers=headers,
                         )
-                        # If WAHA NOWEB store is disabled (HTTP 400/422), enable it + read-only webhook automatically
                         if ov.status_code in (400, 422) and "noweb" in ov.text.lower():
                             cfg_payload: dict[str, Any] = {
                                 "config": {
@@ -280,7 +294,7 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                                 kind = "Group" if chat_id_str.endswith("@g.us") else "DM"
                                 last_msg = ch.get("lastMessage") or {}
                                 if last_msg.get("fromMe") is True:
-                                    continue  # Tobi sent the last message; not an incoming message
+                                    continue
                                 raw_msg = (last_msg.get("_data") or {}).get("message") or {}
                                 body = str(
                                     last_msg.get("body")
@@ -289,18 +303,18 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                                     or ""
                                 ).strip()
                                 if body:
-                                    clean_body = " ".join(body.split())[:260]
+                                    clean_body = _clean_trim(body, 260)
                                     sig = f"{name.lower()}::{clean_body[:80].lower()}"
-                                    if sig in seen_snippets:
+                                    if sig in seen_exact:
                                         continue
-                                    seen_snippets.add(sig)
-                                    transcript_lines.append(f'- [{kind}] {name}: "{clean_body}"')
+                                    seen_exact.add(sig)
+                                    raw_items.append({"kind": kind, "sender": name, "time": "recent", "body": clean_body})
                         elif ov.status_code >= 400:
                             waha_diag = f"WAHA chats/overview returned HTTP {ov.status_code}: {ov.text[:160]}"
                 except Exception as exc:
                     waha_diag = f"WAHA live overview error: {exc}"
 
-            if not transcript_lines:
+            if not raw_items:
                 msg = (
                     waha_diag
                     or f"No inbound personal WhatsApp messages found in the last {hours}h. (Read-only listener active — zero messages sent.)"
@@ -311,44 +325,100 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                     summary=msg,
                 )
 
-            numbered = "\n".join(f"[{i}] {line}" for i, line in enumerate(transcript_lines))
+            # Deduplicate identical/repeated forwards across multiple groups (e.g. TEDx announcement in 2 groups)
+            deduped: list[dict[str, Any]] = []
+            by_body_key: dict[str, dict[str, Any]] = {}
+            for item in raw_items:
+                body_key = item["body"][:70].lower().strip()
+                if len(body_key) >= 24 and body_key in by_body_key:
+                    existing = by_body_key[body_key]
+                    if item["sender"] not in existing["senders"]:
+                        existing["senders"].append(item["sender"])
+                else:
+                    entry = {
+                        "kind": item["kind"],
+                        "senders": [item["sender"]],
+                        "body": item["body"],
+                    }
+                    deduped.append(entry)
+                    if len(body_key) >= 24:
+                        by_body_key[body_key] = entry
+
+            verbatim_items: list[dict[str, str]] = []
+            numbered_lines: list[str] = []
+            for i, d in enumerate(deduped):
+                sender_label = " & ".join(d["senders"])
+                line = f'- [{d["kind"]}] {sender_label}: "{d["body"]}"'
+                verbatim_items.append({"kind": d["kind"], "sender": sender_label, "body": d["body"], "line": line})
+                numbered_lines.append(f"[{i}] {line}")
+
             sys_p = (
-                f"You are Tiara, {ctx.settings.owner_name}'s WhatsApp triage classifier.\n"
-                "Inspect the numbered messages below. Return ONLY valid JSON: {\"urgent\": [<int indices>]}\n"
-                "Include an index in `urgent` ONLY if it is a direct personal request, deadline, or urgent question aimed at Tobi.\n"
-                "Casual greetings ('hey'), group broadcasts, memes, religious greetings, or announcements are NOT urgent.\n"
-                "If nothing is urgent, return {\"urgent\": []}."
+                f"You are Tiara, {ctx.settings.owner_name}'s Chief-of-Staff WhatsApp Intelligence Profiler (READ-ONLY).\n"
+                "Analyze the numbered messages below and output ONLY a single valid JSON object in English:\n"
+                '{"executive_summary": "<2-3 crisp sentences synthesizing what actually matters across these messages — zero invented facts>", '
+                '"urgent_indices": [<int indices of direct personal requests or real deadlines>], '
+                '"recommended_actions": [{"label": "<short 3-6 word button label>", "prompt": "<exact /calendar, /tasks, or /whatsapp command Tiara can run>"}]}\n'
+                "Rules:\n"
+                "- Base every summary sentence and recommended action STRICTLY on facts written in the messages.\n"
+                "- Recommend 0 to 3 high-value concrete actions (e.g. adding an announced event to /calendar, creating a /tasks item, or drafting a /whatsapp reply to a DM).\n"
+                "- Casual greetings, memes, and religious broadcasts are NOT urgent."
             )
+            exec_summary = ""
             urgent_idx: set[int] = set()
+            rec_actions: list[dict[str, str]] = []
             try:
-                raw_cls = await ctx.llm.chat(
-                    messages=[{"role": "system", "content": sys_p}, {"role": "user", "content": numbered}],
-                    role="agent",
-                    temperature=0.05,
-                    max_tokens=80,
-                    json_mode=True,
-                )
                 import json as _json
 
+                raw_cls = await ctx.llm.chat(
+                    messages=[{"role": "system", "content": sys_p}, {"role": "user", "content": "\n".join(numbered_lines)}],
+                    role="agent",
+                    temperature=0.15,
+                    max_tokens=260,
+                    json_mode=True,
+                )
                 parsed = _json.loads(raw_cls)
-                if isinstance(parsed, dict) and isinstance(parsed.get("urgent"), list):
-                    urgent_idx = {int(x) for x in parsed["urgent"] if isinstance(x, int) and 0 <= x < len(transcript_lines)}
+                if isinstance(parsed, dict):
+                    exec_summary = str(parsed.get("executive_summary") or "").strip()
+                    if isinstance(parsed.get("urgent_indices"), list):
+                        urgent_idx = {int(x) for x in parsed["urgent_indices"] if isinstance(x, int) and 0 <= x < len(verbatim_items)}
+                    if isinstance(parsed.get("recommended_actions"), list):
+                        for act in parsed["recommended_actions"][:3]:
+                            if isinstance(act, dict) and act.get("label") and act.get("prompt"):
+                                rec_actions.append({"label": str(act["label"]).strip(), "prompt": str(act["prompt"]).strip()})
             except Exception:
-                urgent_idx = set()
+                exec_summary = f"Scanned {len(verbatim_items)} unique WhatsApp conversation(s) from the last {hours}h."
 
-            urgent_lines = [transcript_lines[i] for i in range(len(transcript_lines)) if i in urgent_idx]
-            casual_lines = [transcript_lines[i] for i in range(len(transcript_lines)) if i not in urgent_idx]
-            digest = (
+            urgent_items = [verbatim_items[i] for i in range(len(verbatim_items)) if i in urgent_idx]
+            casual_items = [verbatim_items[i] for i in range(len(verbatim_items)) if i not in urgent_idx]
+
+            md_parts = []
+            if exec_summary:
+                md_parts.append(f"### Chief-of-Staff Summary\n{exec_summary}")
+            md_parts.append(
                 "### Urgent / Direct Requests\n"
-                + ("\n".join(urgent_lines) if urgent_lines else "- None.")
-                + "\n\n### Casual & Group Broadcasts\n"
-                + ("\n".join(casual_lines) if casual_lines else "- None.")
+                + ("\n".join(x["line"] for x in urgent_items) if urgent_items else "- None.")
             )
+            if rec_actions:
+                md_parts.append(
+                    "### Recommended Actions\n"
+                    + "\n".join(f"- **{a['label']}**" for a in rec_actions)
+                )
+            digest_md = "\n\n".join(md_parts)
 
             return ToolResult(
                 ok=True,
-                data={"count": len(transcript_lines), "urgent_count": len(urgent_lines), "hours": hours, "digest": digest},
-                summary=digest,
+                data={
+                    "digest_kind": "whatsapp",
+                    "count": len(verbatim_items),
+                    "urgent_count": len(urgent_items),
+                    "hours": hours,
+                    "executive_summary": exec_summary,
+                    "urgent": urgent_items,
+                    "casual": casual_items,
+                    "recommended_actions": rec_actions,
+                    "digest": digest_md,
+                },
+                summary=digest_md,
             )
 
         if tool_name == "read_chat_history":

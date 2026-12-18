@@ -6,13 +6,14 @@ from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 import json
 import re
+import secrets
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
-from app.db.models import ApprovalItem, Contact, MessageLog, Task
+from app.db.models import AgentPlan, ApprovalItem, Contact, MessageLog, Task
 from app.diadems.base import DiademContext
 from app.diadems.registry import DiademRegistry
 from app.events.bus import EventBus
@@ -56,6 +57,9 @@ _SLASH_ALIASES: dict[str, str] = {
     "watch": "signal_sniper",
     "sniper": "signal_sniper",
     "signal_sniper": "signal_sniper",
+    "plan": "__plan__",
+    "followup": "__followup__",
+    "follow_up": "__followup__",
 }
 
 _UI_WORKSPACES: dict[str, str] = {
@@ -388,6 +392,20 @@ class TiaraOrchestrator:
 
         ctx = self._make_ctx(db)
 
+        if slash_diadem == "__followup__":
+            mem_block = await self.memory.build_context_block(db, query=slash_body or cleaned)
+            res = await self._execute_followup_mode(prompt=slash_body or cleaned, history=history, mem_block=mem_block)
+            db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=res["reply"]))
+            await db.commit()
+            return res
+
+        if slash_diadem == "__plan__":
+            mem_block = await self.memory.build_context_block(db, query=slash_body or cleaned)
+            res = await self._execute_plan_mode(db=db, goal=slash_body or cleaned, history=history, mem_block=mem_block)
+            db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=res["reply"]))
+            await db.commit()
+            return res
+
         if slash_diadem == "brain_dump" and slash_body:
             res = await self._execute_brain_dump(db=db, ramble=slash_body, ctx=ctx)
             db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=res["reply"]))
@@ -414,9 +432,15 @@ class TiaraOrchestrator:
             )
             res_obj = outcome.get("result") if isinstance(outcome.get("result"), dict) else {}
             reply = str(res_obj.get("summary") or "Checked your WhatsApp inbox.")
+            entity = res_obj.get("data") if isinstance(res_obj.get("data"), dict) else {}
+            ui_card = (
+                {"diadem": "waha_whatsapp", "tool": "summarize_inbox", "title": "WhatsApp Digest", "entity": entity}
+                if entity.get("digest_kind")
+                else None
+            )
             db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=reply))
             await db.commit()
-            return {"reply": reply, "learned_fact_key": None, "tool_result": outcome}
+            return {"reply": reply, "learned_fact_key": None, "tool_result": outcome, "ui_card": ui_card}
 
         if slash_diadem and slash_diadem in self.registry.diadems:
             mem_block = await self.memory.build_context_block(db, query=slash_body or slash_diadem)
@@ -1058,6 +1082,28 @@ class TiaraOrchestrator:
 
         # Instant deterministic fast-paths (0ms LLM wait) for unambiguous commands:
         # 1) `/briefing`, 2) `/dump` Brain Dump Orchestrator, 3) explicit `/notes Title: Body`, 4) direct `/tasks ...`
+        if scoped_diadem == "__followup__":
+            yield f"data: {json.dumps({'type': 'tool_start', 'diadem': 'followup', 'tool': 'clarify'}, ensure_ascii=False)}\n\n"
+            static_dossier = await self.memory.build_static_dossier(db)
+            res = await self._execute_followup_mode(prompt=user_prompt, history=history, mem_block=static_dossier)
+            if res.get("followup_card"):
+                yield f"data: {json.dumps({'type': 'followup_card', 'followup': res['followup_card']}, ensure_ascii=False)}\n\n"
+            db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=res["reply"]))
+            await db.commit()
+            yield f"data: {json.dumps({'type': 'done', **res}, ensure_ascii=False)}\n\n"
+            return
+
+        if scoped_diadem == "__plan__":
+            yield f"data: {json.dumps({'type': 'tool_start', 'diadem': 'plan', 'tool': 'draft_plan'}, ensure_ascii=False)}\n\n"
+            static_dossier = await self.memory.build_static_dossier(db)
+            res = await self._execute_plan_mode(db=db, goal=user_prompt, history=history, mem_block=static_dossier)
+            if res.get("plan_card"):
+                yield f"data: {json.dumps({'type': 'plan_card', 'plan': res['plan_card']}, ensure_ascii=False)}\n\n"
+            db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=res["reply"]))
+            await db.commit()
+            yield f"data: {json.dumps({'type': 'done', **res}, ensure_ascii=False)}\n\n"
+            return
+
         if scoped_diadem == "brain_dump" and user_prompt:
             yield f"data: {json.dumps({'type': 'tool_start', 'diadem': 'brain_dump', 'tool': 'explode_ramble'}, ensure_ascii=False)}\n\n"
             res = await self._execute_brain_dump(db=db, ramble=user_prompt, ctx=ctx)
@@ -1093,9 +1139,17 @@ class TiaraOrchestrator:
             )
             res_obj = outcome.get("result") if isinstance(outcome.get("result"), dict) else {}
             reply = str(res_obj.get("summary") or "Checked your WhatsApp inbox.")
+            entity = res_obj.get("data") if isinstance(res_obj.get("data"), dict) else {}
+            ui_card = (
+                {"diadem": "waha_whatsapp", "tool": "summarize_inbox", "title": "WhatsApp Digest", "entity": entity}
+                if entity.get("digest_kind")
+                else None
+            )
+            if ui_card:
+                yield f"data: {json.dumps({'type': 'tool_result', 'ui_card': ui_card}, ensure_ascii=False)}\n\n"
             db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=reply))
             await db.commit()
-            yield f"data: {json.dumps({'type': 'done', 'reply': reply, 'learned_fact_key': None, 'tool_result': outcome}, ensure_ascii=False)}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'reply': reply, 'learned_fact_key': None, 'tool_result': outcome, 'ui_card': ui_card}, ensure_ascii=False)}\n\n"
             return
 
         if scoped_diadem == "daily_briefing":
@@ -1355,6 +1409,307 @@ class TiaraOrchestrator:
         db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=reply))
         await db.commit()
         yield f"data: {json.dumps({'type': 'done', 'reply': reply, 'learned_fact_key': None, 'diadem_action': last_diadem_action, 'ui_card': last_ui_card, 'approval_card': last_approval_card}, ensure_ascii=False)}\n\n"
+
+    async def _execute_followup_mode(
+        self,
+        prompt: str,
+        history: list[dict[str, str]] | None = None,
+        mem_block: str = "",
+    ) -> dict[str, Any]:
+        """Interactive Follow-Up Mode: ask one crisp clarifying question with 2-4 tappable quick-option pills."""
+        sys_p = (
+            f"You are Tiara, {self.settings.owner_name}'s Chief-of-Staff strategist in Follow-Up Mode.\n"
+            "Your job is to ask ONE focused, high-leverage clarifying question to resolve ambiguity before acting.\n"
+            "Output ONLY valid JSON in English:\n"
+            '{"question": "<concise clarifying question>", '
+            '"options": ["(Recommended) <best default option>", "<alternative 2>", "<alternative 3>"], '
+            '"context_note": "<optional 1-sentence why this matters>"}\n'
+            + (mem_block or "")
+        )
+        msgs: list[dict[str, Any]] = [{"role": "system", "content": sys_p}]
+        if history:
+            msgs.extend(history[-4:])
+        msgs.append({"role": "user", "content": prompt})
+
+        question = f"Before I act on **{prompt[:80]}**, which direction would you prefer?"
+        options = [
+            "(Recommended) Build a step-by-step plan first",
+            "Execute the fastest direct action now",
+            "Save it as a Vault note to revisit later",
+        ]
+        context_note = ""
+        try:
+            raw = await self.llm.chat(messages=msgs, role="agent", temperature=0.25, max_tokens=220, json_mode=True)
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                if parsed.get("question"):
+                    question = str(parsed["question"]).strip()
+                if isinstance(parsed.get("options"), list) and len(parsed["options"]) >= 2:
+                    options = [str(o).strip() for o in parsed["options"][:4] if str(o).strip()]
+                context_note = str(parsed.get("context_note") or "").strip()
+        except Exception:
+            pass
+
+        reply = f"{question}" + (f"\n\n*{context_note}*" if context_note else "")
+        followup_card = {
+            "question": question,
+            "options": options,
+            "context_note": context_note,
+            "context_prompt": prompt,
+        }
+        return {
+            "reply": reply,
+            "learned_fact_key": None,
+            "followup_card": followup_card,
+            "ui_card": None,
+            "approval_card": None,
+        }
+
+    async def _execute_plan_mode(
+        self,
+        db: AsyncSession,
+        goal: str,
+        history: list[dict[str, str]] | None = None,
+        mem_block: str = "",
+    ) -> dict[str, Any]:
+        """Multi-Step Plan Builder: designs a persisted 2-6 step chained plan referencing real Diadem tools."""
+        available_tools: list[str] = []
+        for dname, diadem in self.registry.diadems.items():
+            if not self.registry.is_enabled(dname) or dname == "brain_dump":
+                continue
+            try:
+                for t in await diadem.get_tools():
+                    available_tools.append(f"{dname}.{t.name}: {t.description}")
+            except Exception:
+                continue
+
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC (%A)")
+        sys_p = (
+            f"You are Tiara, {self.settings.owner_name}'s Chief-of-Staff Planner.\n"
+            f"Current datetime: {now_iso} (Timezone: {self.settings.timezone}).\n"
+            "Design a concrete, verifiable 2 to 6 step executable plan using ONLY the available Diadem tools below.\n"
+            "Output ONLY valid JSON in English:\n"
+            '{"title": "<short plan title>", "steps": [\n'
+            '  {"title": "<short human step description>", "diadem": "<diadem_name>", "tool": "<tool_name>", '
+            '"args": {...}, "depends_on_previous": false}\n'
+            "]}\n"
+            "Available Diadem tools:\n"
+            + "\n".join(f"- {t}" for t in available_tools[:35])
+            + ("\n" + mem_block if mem_block else "")
+        )
+        msgs: list[dict[str, Any]] = [{"role": "system", "content": sys_p}]
+        if history:
+            msgs.extend(history[-4:])
+        msgs.append({"role": "user", "content": goal})
+
+        title = f"Plan: {goal[:60]}"
+        steps: list[dict[str, Any]] = []
+        try:
+            raw = await self.llm.chat(messages=msgs, role="agent", temperature=0.2, max_tokens=560, json_mode=True)
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                if parsed.get("title"):
+                    title = str(parsed["title"]).strip()[:180]
+                for idx, st in enumerate((parsed.get("steps") or [])[:6], start=1):
+                    if not isinstance(st, dict):
+                        continue
+                    d_name = str(st.get("diadem") or "").strip()
+                    t_name = str(st.get("tool") or "").strip()
+                    if "." in t_name and not d_name:
+                        d_name, t_name = t_name.split(".", 1)
+                    if d_name not in self.registry.diadems:
+                        continue
+                    is_write = not (
+                        t_name.startswith(("list_", "get_", "search_", "check_", "fetch_", "compile_", "summarize_", "read_"))
+                        or t_name in ("draft_reply_suggestion", "create_task", "save_note", "create_watch")
+                    )
+                    steps.append(
+                        {
+                            "index": idx,
+                            "title": str(st.get("title") or f"Run {d_name}.{t_name}").strip(),
+                            "diadem": d_name,
+                            "tool": t_name,
+                            "args": st.get("args") if isinstance(st.get("args"), dict) else {},
+                            "depends_on_previous": bool(st.get("depends_on_previous", False)),
+                            "requires_approval": is_write,
+                            "status": "pending",
+                            "summary": "",
+                        }
+                    )
+        except Exception:
+            steps = []
+
+        if not steps:
+            steps = [
+                {
+                    "index": 1,
+                    "title": f"Save structured plan outline for '{goal[:50]}'",
+                    "diadem": "notetaker",
+                    "tool": "save_note",
+                    "args": {"title": title, "markdown_body": f"Goal: {goal}", "tags": ["plan"]},
+                    "depends_on_previous": False,
+                    "requires_approval": False,
+                    "status": "pending",
+                    "summary": "",
+                }
+            ]
+
+        short_code = secrets.token_hex(3).upper()
+        plan = AgentPlan(
+            short_code=short_code,
+            title=title,
+            goal=goal,
+            steps_json=steps,
+            results_json=[],
+            status="draft",
+        )
+        db.add(plan)
+        await db.commit()
+        await db.refresh(plan)
+
+        plan_card = {
+            "id": plan.id,
+            "short_code": plan.short_code,
+            "title": plan.title,
+            "goal": plan.goal,
+            "status": plan.status,
+            "steps": plan.steps_json,
+        }
+        reply = f"Drafted a **{len(steps)}-step plan** (`{plan.short_code}`) for **{plan.title}**. Review the steps below and tap **Execute Plan** when ready."
+        return {
+            "reply": reply,
+            "learned_fact_key": None,
+            "plan_card": plan_card,
+            "ui_card": None,
+            "approval_card": None,
+        }
+
+    async def execute_plan(self, db: AsyncSession, plan_id: str) -> dict[str, Any]:
+        """Policy-Native Chained Execution: runs each plan step sequentially, feeding Step N output
+        into Step N+1, auto-acting read/internal steps, and queueing external writes as Approval Cards."""
+        plan = (
+            await db.execute(select(AgentPlan).where((AgentPlan.id == plan_id) | (AgentPlan.short_code == plan_id.upper())))
+        ).scalar_one_or_none()
+        if plan is None:
+            raise LookupError(f"Plan {plan_id!r} not found.")
+
+        plan.status = "running"
+        await db.commit()
+
+        ctx = self._make_ctx(db)
+        steps = [dict(s) for s in (plan.steps_json or [])]
+        prior_outputs: list[str] = []
+        results_log: list[dict[str, Any]] = []
+        approval_cards: list[dict[str, Any]] = []
+        ui_cards: list[dict[str, Any]] = []
+        summary_lines: list[str] = []
+
+        for st in steps:
+            d_name = str(st.get("diadem") or "")
+            t_name = str(st.get("tool") or "")
+            args = dict(st.get("args") or {})
+            if d_name not in self.registry.diadems:
+                st["status"] = "failed"
+                st["summary"] = f"Diadem `{d_name}` is unavailable."
+                summary_lines.append(f"- Step {st.get('index', '?')}: **Skipped** (`{d_name}` unavailable)")
+                continue
+
+            # Dynamic chaining: if step depends on previous outputs, bind concrete arguments via 7B
+            if st.get("depends_on_previous") and prior_outputs:
+                try:
+                    bind_sys = (
+                        "You are Tiara's Chained Plan Argument Binder. Given the previous step outputs and the next tool call, "
+                        "fill in accurate concrete JSON `args` using ONLY real facts from the previous outputs. "
+                        'Output ONLY valid JSON: {"args": {...}}'
+                    )
+                    bind_user = (
+                        f"Goal: {plan.goal}\n"
+                        f"Previous outputs:\n" + "\n".join(prior_outputs[-3:]) + "\n\n"
+                        f"Next step: {st.get('title')} (`{d_name}.{t_name}`)\n"
+                        f"Initial args: {json.dumps(args, ensure_ascii=False)}"
+                    )
+                    raw_bind = await self.llm.chat(
+                        messages=[{"role": "system", "content": bind_sys}, {"role": "user", "content": bind_user}],
+                        role="agent",
+                        temperature=0.1,
+                        max_tokens=260,
+                        json_mode=True,
+                    )
+                    parsed_bind = json.loads(raw_bind)
+                    if isinstance(parsed_bind, dict) and isinstance(parsed_bind.get("args"), dict):
+                        args = parsed_bind["args"]
+                except Exception:
+                    pass
+
+            outcome = await self.registry.execute_with_policy(
+                full_tool_name=f"{d_name}.{t_name}",
+                args=args,
+                ctx=ctx,
+                draft_text=_format_approval_draft(t_name, args),
+                context_messages=[{"role": "user", "content": plan.goal}],
+                is_owner_initiated=True,
+            )
+
+            if outcome.get("status") == "queued_for_approval":
+                card = {
+                    "id": outcome.get("approval_id", ""),
+                    "short_code": outcome.get("short_code", ""),
+                    "diadem_name": d_name,
+                    "tool_name": t_name,
+                    "draft_text": _format_approval_draft(t_name, args),
+                    "risk_tier": outcome.get("tier", "draft_approve"),
+                    "reason": outcome.get("reason", "Requires your approval."),
+                    "status": "pending",
+                }
+                approval_cards.append(card)
+                st["status"] = "awaiting_approval"
+                st["summary"] = f"Queued for approval ({card['short_code']})"
+                summary_lines.append(f"- Step {st.get('index', '?')} (**{st.get('title')}**): Queued for approval (`{card['short_code']}`)")
+            else:
+                res_obj = outcome.get("result") if isinstance(outcome.get("result"), dict) else {}
+                if res_obj.get("ok") is False:
+                    err = str(res_obj.get("error") or "Execution error")
+                    st["status"] = "failed"
+                    st["summary"] = err
+                    summary_lines.append(f"- Step {st.get('index', '?')} (**{st.get('title')}**): Failed — {err}")
+                else:
+                    step_sum = str(res_obj.get("summary") or f"Completed {d_name}.{t_name}")
+                    st["status"] = "done"
+                    st["summary"] = step_sum[:240]
+                    prior_outputs.append(f"Step {st.get('index', '?')} ({d_name}.{t_name}): {step_sum[:600]}")
+                    summary_lines.append(f"- Step {st.get('index', '?')} (**{st.get('title')}**): {step_sum.splitlines()[0][:140]}")
+                    if isinstance(res_obj.get("data"), dict):
+                        ui_cards.append(
+                            {
+                                "diadem": d_name,
+                                "tool": t_name,
+                                "title": _UI_WORKSPACES.get(d_name) or d_name.replace("_", " ").title(),
+                                "workspace_id": d_name if d_name in _UI_WORKSPACES else None,
+                                "entity": res_obj["data"],
+                            }
+                        )
+            results_log.append({"step": st.get("index"), "status": st["status"], "summary": st["summary"]})
+
+        plan.steps_json = steps
+        plan.results_json = results_log
+        plan.status = "completed"
+        await db.commit()
+        await db.refresh(plan)
+
+        reply = f"### Executed Plan: {plan.title} (`{plan.short_code}`)\n" + "\n".join(summary_lines)
+        return {
+            "plan": {
+                "id": plan.id,
+                "short_code": plan.short_code,
+                "title": plan.title,
+                "goal": plan.goal,
+                "status": plan.status,
+                "steps": plan.steps_json,
+            },
+            "reply": reply,
+            "ui_cards": ui_cards,
+            "approval_cards": approval_cards,
+        }
 
     async def handle_external_contact_message(
         self,

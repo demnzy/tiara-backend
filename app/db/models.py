@@ -191,6 +191,22 @@ class SignalWatch(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
 
+class AgentPlan(Base):
+    """Persistent executable multi-step plan built by Tiara's `/plan` mode."""
+
+    __tablename__ = "agent_plans"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    short_code: Mapped[str] = mapped_column(String(12), unique=True, index=True)
+    title: Mapped[str] = mapped_column(String(240))
+    goal: Mapped[str] = mapped_column(Text)
+    steps_json: Mapped[list] = mapped_column(JSON, default=list)
+    results_json: Mapped[list] = mapped_column(JSON, default=list)
+    status: Mapped[str] = mapped_column(String(24), default="draft", index=True)  # draft | running | completed | cancelled
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
 class MessageLog(Base):
     __tablename__ = "messages_log"
 

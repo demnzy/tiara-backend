@@ -19,7 +19,7 @@ from app.auth.security import (
     verify_waha_hmac,
 )
 from app.config import Settings, get_settings
-from app.db.models import ApprovalItem, Contact, DPOFeedbackPair, Fact, Note, Task
+from app.db.models import AgentPlan, ApprovalItem, Contact, DPOFeedbackPair, Fact, Note, Task
 from app.db.session import get_db
 
 router = APIRouter(prefix="/v1")
@@ -109,6 +109,11 @@ class CustomMCPCreateRequest(BaseModel):
 class DiademToolCallRequest(BaseModel):
     args: dict[str, Any] = {}
     draft_text: str = ""
+
+
+class PlanUpdateRequest(BaseModel):
+    title: str | None = None
+    steps: list[dict[str, Any]] | None = None
 
 
 # --- Auth Routes ---
@@ -670,6 +675,66 @@ async def invoke_diadem_tool(
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+# --- Executable Multi-Step Agent Plans (`/v1/plans/*`) ---
+
+@router.post("/plans/{plan_id}/execute")
+async def execute_agent_plan(
+    plan_id: str,
+    request: Request,
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    orch = request.app.state.orchestrator
+    try:
+        return await orch.execute_plan(db=db, plan_id=plan_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.patch("/plans/{plan_id}")
+async def update_agent_plan(
+    plan_id: str,
+    body: PlanUpdateRequest,
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    row = (
+        await db.execute(select(AgentPlan).where((AgentPlan.id == plan_id) | (AgentPlan.short_code == plan_id.upper())))
+    ).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Plan {plan_id!r} not found.")
+    if body.title is not None and body.title.strip():
+        row.title = body.title.strip()
+    if body.steps is not None:
+        row.steps_json = body.steps
+    await db.commit()
+    await db.refresh(row)
+    return {
+        "id": row.id,
+        "short_code": row.short_code,
+        "title": row.title,
+        "goal": row.goal,
+        "steps": row.steps_json,
+        "status": row.status,
+    }
+
+
+@router.post("/plans/{plan_id}/cancel")
+async def cancel_agent_plan(
+    plan_id: str,
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    row = (
+        await db.execute(select(AgentPlan).where((AgentPlan.id == plan_id) | (AgentPlan.short_code == plan_id.upper())))
+    ).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Plan {plan_id!r} not found.")
+    row.status = "cancelled"
+    await db.commit()
+    return {"id": row.id, "short_code": row.short_code, "status": "cancelled"}
 
 
 # --- WAHA Core Multi-Endpoint Webhook (`tiara` or `personal`) ---
