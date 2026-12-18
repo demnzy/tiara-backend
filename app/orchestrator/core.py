@@ -1472,45 +1472,49 @@ class TiaraOrchestrator:
         history: list[dict[str, str]] | None = None,
         mem_block: str = "",
     ) -> dict[str, Any]:
-        """Multi-Step Plan Builder: designs a persisted 2-6 step chained plan referencing real Diadem tools."""
-        available_tools: list[str] = []
-        for dname, diadem in self.registry.diadems.items():
-            if not self.registry.is_enabled(dname) or dname == "brain_dump":
-                continue
-            try:
-                for t in await diadem.get_tools():
-                    available_tools.append(f"{dname}.{t.name}: {t.description}")
-            except Exception:
-                continue
+        """Multi-Step Plan Builder: fast compact tool catalog -> real 2-5 step chained plan."""
+        # Compact tool cheat sheet (~180 tokens vs 1,500+) so 7B CPU generates rich plans in ~18-25s!
+        compact_catalog = (
+            "- sourcing.web_search(query) — live web search for routes, prices, weather, facts\n"
+            "- sourcing.research_and_save(topic) — search web & save cited Markdown brief to Vault\n"
+            "- google_calendar.list_events(days_ahead) — check existing schedule\n"
+            "- google_calendar.create_event(summary, start_iso, location) — schedule event (approval)\n"
+            "- tasks_calendar.create_task(title, due_text, priority) — add task/checklist item\n"
+            "- notetaker.save_note(title, markdown_body, tags) — save structured Markdown note\n"
+            "- email.list_unread(limit) — check unread emails\n"
+            "- email.send_email(to, subject, body) — draft/send email (approval)\n"
+            "- waha_whatsapp.summarize_inbox(hours) — read-only WhatsApp digest\n"
+            "- signal_sniper.create_watch(name, target, watch_for) — 24/7 web change watch"
+        )
 
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC (%A)")
         sys_p = (
-            f"You are Tiara, {self.settings.owner_name}'s Chief-of-Staff Planner.\n"
-            f"Current datetime: {now_iso} (Timezone: {self.settings.timezone}).\n"
-            "Design a concrete, verifiable 2 to 6 step executable plan using ONLY the available Diadem tools below.\n"
+            f"You are Tiara, {self.settings.owner_name}'s Chief-of-Staff Planner (Location: Minna, Nigeria; TZ: WAT).\n"
+            f"Now: {now_iso}.\n"
+            "Create a practical 3 to 5 step executable plan using ONLY the tools below.\n"
             "Output ONLY valid JSON in English:\n"
-            '{"title": "<short plan title>", "steps": [\n'
-            '  {"title": "<short human step description>", "diadem": "<diadem_name>", "tool": "<tool_name>", '
-            '"args": {...}, "depends_on_previous": false}\n'
+            '{"title": "<short title>", "overview": "<2-sentence summary of the plan>", "steps": [\n'
+            '  {"title": "<clear step action>", "detail": "<what this step will produce/check>", '
+            '"diadem": "<diadem>", "tool": "<tool>", "args": {...}, "depends_on_previous": false}\n'
             "]}\n"
-            "Available Diadem tools:\n"
-            + "\n".join(f"- {t}" for t in available_tools[:35])
-            + ("\n" + mem_block if mem_block else "")
+            f"Tools:\n{compact_catalog}"
         )
         msgs: list[dict[str, Any]] = [{"role": "system", "content": sys_p}]
         if history:
-            msgs.extend(history[-4:])
+            msgs.extend(history[-2:])
         msgs.append({"role": "user", "content": goal})
 
         title = f"Plan: {goal[:60]}"
+        overview = ""
         steps: list[dict[str, Any]] = []
         try:
-            raw = await self.llm.chat(messages=msgs, role="agent", temperature=0.2, max_tokens=560, json_mode=True)
+            raw = await self.llm.chat(messages=msgs, role="agent", temperature=0.2, max_tokens=380, json_mode=True)
             parsed = json.loads(raw)
             if isinstance(parsed, dict):
                 if parsed.get("title"):
                     title = str(parsed["title"]).strip()[:180]
-                for idx, st in enumerate((parsed.get("steps") or [])[:6], start=1):
+                overview = str(parsed.get("overview") or "").strip()
+                for idx, st in enumerate((parsed.get("steps") or [])[:5], start=1):
                     if not isinstance(st, dict):
                         continue
                     d_name = str(st.get("diadem") or "").strip()
@@ -1521,12 +1525,13 @@ class TiaraOrchestrator:
                         continue
                     is_write = not (
                         t_name.startswith(("list_", "get_", "search_", "check_", "fetch_", "compile_", "summarize_", "read_"))
-                        or t_name in ("draft_reply_suggestion", "create_task", "save_note", "create_watch")
+                        or t_name in ("draft_reply_suggestion", "create_task", "save_note", "create_watch", "web_search", "research_and_save")
                     )
                     steps.append(
                         {
                             "index": idx,
                             "title": str(st.get("title") or f"Run {d_name}.{t_name}").strip(),
+                            "detail": str(st.get("detail") or "").strip(),
                             "diadem": d_name,
                             "tool": t_name,
                             "args": st.get("args") if isinstance(st.get("args"), dict) else {},
@@ -1543,15 +1548,40 @@ class TiaraOrchestrator:
             steps = [
                 {
                     "index": 1,
-                    "title": f"Save structured plan outline for '{goal[:50]}'",
-                    "diadem": "notetaker",
-                    "tool": "save_note",
-                    "args": {"title": title, "markdown_body": f"Goal: {goal}", "tags": ["plan"]},
+                    "title": f"Research live info for '{goal[:50]}'",
+                    "detail": "Run a live web search for up-to-date details and logistics.",
+                    "diadem": "sourcing",
+                    "tool": "web_search",
+                    "args": {"query": goal},
                     "depends_on_previous": False,
                     "requires_approval": False,
                     "status": "pending",
                     "summary": "",
-                }
+                },
+                {
+                    "index": 2,
+                    "title": "Check tomorrow's Google Calendar schedule",
+                    "detail": "Verify any conflicts or existing commitments.",
+                    "diadem": "google_calendar",
+                    "tool": "list_events",
+                    "args": {"days_ahead": 3},
+                    "depends_on_previous": False,
+                    "requires_approval": False,
+                    "status": "pending",
+                    "summary": "",
+                },
+                {
+                    "index": 3,
+                    "title": f"Save structured plan note: {title[:45]}",
+                    "detail": "Compile findings and schedule into a clean Vault note.",
+                    "diadem": "notetaker",
+                    "tool": "save_note",
+                    "args": {"title": title, "markdown_body": f"Goal: {goal}", "tags": ["plan"]},
+                    "depends_on_previous": True,
+                    "requires_approval": False,
+                    "status": "pending",
+                    "summary": "",
+                },
             ]
 
         short_code = secrets.token_hex(3).upper()
@@ -1571,11 +1601,16 @@ class TiaraOrchestrator:
             "id": plan.id,
             "short_code": plan.short_code,
             "title": plan.title,
+            "overview": overview,
             "goal": plan.goal,
             "status": plan.status,
             "steps": plan.steps_json,
         }
-        reply = f"Drafted a **{len(steps)}-step plan** (`{plan.short_code}`) for **{plan.title}**. Review the steps below and tap **Execute Plan** when ready."
+        reply = (
+            f"Drafted a **{len(steps)}-step plan** (`{plan.short_code}`) for **{plan.title}**."
+            + (f"\n\n{overview}" if overview else "")
+            + "\n\nReview the steps below and tap **Execute Plan** when ready."
+        )
         return {
             "reply": reply,
             "learned_fact_key": None,
