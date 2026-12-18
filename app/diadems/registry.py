@@ -490,8 +490,30 @@ class DiademRegistry:
                 data = s_resp.json() if s_resp.content else {}
                 st = str(data.get("status") or "UNKNOWN")
                 if st in ("STOPPED", "FAILED"):
+                    # If session failed (e.g. unlinked from phone or stale creds), logout/reset & start fresh with NOWEB full_sync
+                    if st == "FAILED":
+                        await client.post(f"{url}/api/sessions/{session}/logout", headers=headers)
+                        await asyncio.sleep(1.0)
+                    start_cfg: dict[str, Any] = {
+                        "name": session,
+                        "config": {
+                            "noweb": {"store": {"enabled": True, "full_sync": True}},
+                            "webhooks": [
+                                {
+                                    "url": "http://backend:8000/v1/webhooks/waha/personal",
+                                    "events": ["message"],
+                                    **(
+                                        {"hmac": {"key": self.settings.waha_webhook_secret}}
+                                        if self.settings.waha_webhook_secret
+                                        else {}
+                                    ),
+                                }
+                            ],
+                        },
+                    }
+                    await client.put(f"{url}/api/sessions/{session}", json={"config": start_cfg["config"]}, headers=headers)
                     await client.post(f"{url}/api/sessions/{session}/restart", headers=headers)
-                    for _ in range(4):
+                    for _ in range(6):
                         await asyncio.sleep(1.5)
                         s_resp = await client.get(f"{url}/api/sessions/{session}", headers=headers)
                         data = s_resp.json() if s_resp.content else {}
