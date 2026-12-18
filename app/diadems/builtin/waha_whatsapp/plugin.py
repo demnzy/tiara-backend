@@ -177,11 +177,11 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                             params={"limit": 15},
                             headers=headers,
                         )
-                        # If WAHA NOWEB store is disabled (HTTP 422), enable it + read-only webhook automatically
-                        if ov.status_code == 422:
+                        # If WAHA NOWEB store is disabled (HTTP 400/422), enable it + read-only webhook automatically
+                        if ov.status_code in (400, 422) and "noweb" in ov.text.lower():
                             cfg_payload: dict[str, Any] = {
                                 "config": {
-                                    "noweb": {"store": {"enabled": True, "fullSync": False}},
+                                    "noweb": {"store": {"enabled": True, "full_sync": True}},
                                     "webhooks": [
                                         {
                                             "url": "http://backend:8000/v1/webhooks/waha/personal",
@@ -203,11 +203,11 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                             if put_r.status_code < 400:
                                 await client.post(f"{base_url}/api/sessions/{session}/restart", headers=headers)
                                 waha_diag = (
-                                    "Enabled WAHA's NOWEB message store & read-only webhook on your paired session and restarted it. "
-                                    "Wait ~5 seconds for sync, then ask again!"
+                                    "Enabled WAHA's NOWEB message store (`full_sync=True`) & read-only webhook on your paired session and restarted it. "
+                                    "Wait ~8 seconds for sync, then ask again!"
                                 )
                             else:
-                                waha_diag = f"WAHA NOWEB store is disabled (HTTP 422) and auto-enable returned HTTP {put_r.status_code}: {put_r.text[:160]}"
+                                waha_diag = f"WAHA NOWEB store is disabled and auto-enable returned HTTP {put_r.status_code}: {put_r.text[:160]}"
                         elif ov.status_code == 200 and ov.content:
                             chats = ov.json() if isinstance(ov.json(), list) else []
                             for ch in chats:
