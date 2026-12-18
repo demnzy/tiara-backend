@@ -322,26 +322,45 @@ class EmailDiadem(BaseDiadem):
             emails = (unread_res.data or {}).get("emails") or []
             if not emails:
                 return unread_res
-            raw_list = "\n".join(
-                f'- [#{e["id"]}] From: {e["from"]} | Subject: {e["subject"]} | Snippet: "{e["snippet"]}"'
-                for e in emails
+            numbered = "\n".join(
+                f'[{i}] From: {e["from"]} | Subject: {e["subject"]} | Snippet: "{e["snippet"][:140]}"'
+                for i, e in enumerate(emails)
             )
             sys_p = (
-                f"You are Tiara, {ctx.settings.owner_name}'s strictly factual Email Triage Chief of Staff.\n"
-                "Report ONLY what is written below. Never invent deadlines or tasks. Include a short verbatim quote per item.\n"
-                "Format strictly in English Markdown with:\n"
-                "### Urgent / Direct Requests\n### Newsletters, Alerts & Receipts"
+                f"You are Tiara, {ctx.settings.owner_name}'s email triage classifier.\n"
+                'Return ONLY valid JSON: {"urgent": [<int indices>]}\n'
+                "Include an index in `urgent` ONLY if it is a direct human email, deadline, interview, or action-required notice.\n"
+                "Bank alerts, newsletters, promos, and automated receipts are NOT urgent. If none, return {\"urgent\": []}."
             )
+            urgent_idx: set[int] = set()
             try:
-                digest = await ctx.llm.chat(
-                    messages=[{"role": "system", "content": sys_p}, {"role": "user", "content": raw_list}],
+                import json as _json
+
+                raw_cls = await ctx.llm.chat(
+                    messages=[{"role": "system", "content": sys_p}, {"role": "user", "content": numbered}],
                     role="agent",
-                    temperature=0.1,
-                    max_tokens=420,
+                    temperature=0.05,
+                    max_tokens=80,
+                    json_mode=True,
                 )
+                parsed = _json.loads(raw_cls)
+                if isinstance(parsed, dict) and isinstance(parsed.get("urgent"), list):
+                    urgent_idx = {int(x) for x in parsed["urgent"] if isinstance(x, int) and 0 <= x < len(emails)}
             except Exception:
-                digest = unread_res.summary
-            return ToolResult(ok=True, data={"count": len(emails), "emails": emails}, summary=digest)
+                urgent_idx = set()
+
+            def _fmt_mail(e: dict[str, Any]) -> str:
+                return f"- **#{e['id']} · {e['subject']}** — *{e['from']}*\n  > {e['snippet'][:140]}"
+
+            urgent_lines = [_fmt_mail(emails[i]) for i in range(len(emails)) if i in urgent_idx]
+            other_lines = [_fmt_mail(emails[i]) for i in range(len(emails)) if i not in urgent_idx]
+            digest = (
+                "### Urgent / Direct Requests\n"
+                + ("\n".join(urgent_lines) if urgent_lines else "- None.")
+                + "\n\n### Newsletters, Alerts & Receipts\n"
+                + ("\n".join(other_lines) if other_lines else "- None.")
+            )
+            return ToolResult(ok=True, data={"count": len(emails), "urgent_count": len(urgent_lines), "emails": emails}, summary=digest)
 
         if tool_name == "mark_as_read":
             if not (creds["imap_host"] and creds["email_address"] and creds["app_password"]):

@@ -43,7 +43,7 @@ class DualModelClient:
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
-            "options": {"num_ctx": 2048},
+            "options": {"num_ctx": 2048, "num_thread": 4},
         }
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
@@ -75,7 +75,7 @@ class DualModelClient:
             "temperature": temperature,
             "max_tokens": max_tokens,
             "stream": True,
-            "options": {"num_ctx": 2048},
+            "options": {"num_ctx": 2048, "num_thread": 4},
         }
         if tools:
             payload["tools"] = tools

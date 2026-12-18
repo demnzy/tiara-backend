@@ -311,30 +311,43 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                     summary=msg,
                 )
 
-            transcript = "\n".join(transcript_lines)
+            numbered = "\n".join(f"[{i}] {line}" for i, line in enumerate(transcript_lines))
             sys_p = (
-                f"You are Tiara, {ctx.settings.owner_name}'s strictly factual WhatsApp Intelligence Profiler (READ-ONLY).\n"
-                "STRICT GROUNDING RULES:\n"
-                "- Report ONLY what is literally written in the messages below. NEVER invent deadlines, tasks, venues, or action items that are not explicitly stated.\n"
-                "- If a message is just casual chat, a meme, football banter, or a broadcast/announcement, put it under 'Casual & Group Broadcasts' — NOT 'Urgent'.\n"
-                "- If there are NO truly urgent messages, write '- None.' under Urgent.\n"
-                "- Include a short verbatim quote from the actual message for each item so Tobi can verify it.\n"
-                "Format strictly in English Markdown with:\n"
-                "### Urgent / Direct Requests\n### Casual & Group Broadcasts"
+                f"You are Tiara, {ctx.settings.owner_name}'s WhatsApp triage classifier.\n"
+                "Inspect the numbered messages below. Return ONLY valid JSON: {\"urgent\": [<int indices>]}\n"
+                "Include an index in `urgent` ONLY if it is a direct personal request, deadline, or urgent question aimed at Tobi.\n"
+                "Casual greetings ('hey'), group broadcasts, memes, religious greetings, or announcements are NOT urgent.\n"
+                "If nothing is urgent, return {\"urgent\": []}."
             )
+            urgent_idx: set[int] = set()
             try:
-                digest = await ctx.llm.chat(
-                    messages=[{"role": "system", "content": sys_p}, {"role": "user", "content": transcript}],
+                raw_cls = await ctx.llm.chat(
+                    messages=[{"role": "system", "content": sys_p}, {"role": "user", "content": numbered}],
                     role="agent",
-                    temperature=0.1,
-                    max_tokens=420,
+                    temperature=0.05,
+                    max_tokens=80,
+                    json_mode=True,
                 )
+                import json as _json
+
+                parsed = _json.loads(raw_cls)
+                if isinstance(parsed, dict) and isinstance(parsed.get("urgent"), list):
+                    urgent_idx = {int(x) for x in parsed["urgent"] if isinstance(x, int) and 0 <= x < len(transcript_lines)}
             except Exception:
-                digest = f"### Recent WhatsApp Messages ({len(transcript_lines)})\n" + transcript
+                urgent_idx = set()
+
+            urgent_lines = [transcript_lines[i] for i in range(len(transcript_lines)) if i in urgent_idx]
+            casual_lines = [transcript_lines[i] for i in range(len(transcript_lines)) if i not in urgent_idx]
+            digest = (
+                "### Urgent / Direct Requests\n"
+                + ("\n".join(urgent_lines) if urgent_lines else "- None.")
+                + "\n\n### Casual & Group Broadcasts\n"
+                + ("\n".join(casual_lines) if casual_lines else "- None.")
+            )
 
             return ToolResult(
                 ok=True,
-                data={"count": len(rows), "hours": hours, "digest": digest},
+                data={"count": len(transcript_lines), "urgent_count": len(urgent_lines), "hours": hours, "digest": digest},
                 summary=digest,
             )
 
