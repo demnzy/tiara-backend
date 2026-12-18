@@ -159,7 +159,7 @@ def test_draft_approve_enforced_on_all_write_tools_and_preserves_readonly(tmp_pa
             f"Read-only email.list_unread was wrongly approval-gated! Got: {res_rd.json()}"
         )
 
-        # 4. google_calendar.list_events (read-only) MUST NOT queue for approval under draft_approve!
+        # 4. google_calendar.list_events & waha_whatsapp.summarize_inbox (read-only) MUST NOT queue for approval under draft_approve!
         res_cal_rd = client.post(
             "/v1/diadems/google_calendar/tools/list_events",
             json={"args": {"days_ahead": 3}},
@@ -167,6 +167,19 @@ def test_draft_approve_enforced_on_all_write_tools_and_preserves_readonly(tmp_pa
         )
         assert res_cal_rd.status_code == 200
         assert res_cal_rd.json()["status"] == "executed"
+
+        client.patch(
+            "/v1/diadems/waha_whatsapp/config",
+            json={"autonomy_tier": "draft_approve", "enabled": True},
+            headers=headers,
+        )
+        res_wa_rd = client.post(
+            "/v1/diadems/waha_whatsapp/tools/summarize_inbox",
+            json={"args": {"hours": 24}},
+            headers=headers,
+        )
+        assert res_wa_rd.status_code == 200
+        assert res_wa_rd.json()["status"] == "executed"
 
 
 def test_encrypted_credentials_and_oauth_refresh_token_survive_config_saves(tmp_path: Path) -> None:

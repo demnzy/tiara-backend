@@ -160,17 +160,41 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                     .limit(limit)
                 )
             ).scalars().all()
-            if not rows:
+            transcript_lines = [
+                f"- [{m.created_at.strftime('%H:%M') if m.created_at else '--:--'}] {m.sender}: {m.content[:240]}"
+                for m in reversed(rows)
+            ]
+
+            # If webhook logs are empty, also pull a live read-only chat overview directly from WAHA
+            if not transcript_lines and ctx.settings.waha_tiara_url:
+                try:
+                    base_url, api_key, session = self._resolve_endpoint("tiara", ctx.settings)
+                    headers = {"X-Api-Key": api_key} if api_key else {}
+                    async with httpx.AsyncClient(timeout=8.0) as client:
+                        ov = await client.get(
+                            f"{base_url}/api/{session}/chats/overview",
+                            params={"limit": 15},
+                            headers=headers,
+                        )
+                    if ov.status_code == 200 and ov.content:
+                        chats = ov.json() if isinstance(ov.json(), list) else []
+                        for ch in chats:
+                            name = str(ch.get("name") or ch.get("id") or "Unknown")
+                            last_msg = ch.get("lastMessage") or {}
+                            body = str(last_msg.get("body") or "").strip()
+                            if body:
+                                transcript_lines.append(f"- [recent] {name}: {body[:240]}")
+                except Exception:
+                    pass
+
+            if not transcript_lines:
                 return ToolResult(
                     ok=True,
                     data={"count": 0, "hours": hours},
-                    summary=f"No inbound personal WhatsApp messages logged in the last {hours}h. (Read-only listener active — zero messages sent.)",
+                    summary=f"No inbound personal WhatsApp messages found in the last {hours}h. (Read-only listener active — zero messages sent.)",
                 )
 
-            transcript = "\n".join(
-                f"- [{m.created_at.strftime('%H:%M') if m.created_at else '--:--'}] {m.sender}: {m.content[:240]}"
-                for m in reversed(rows)
-            )
+            transcript = "\n".join(transcript_lines)
             sys_p = (
                 f"You are Tiara, {ctx.settings.owner_name}'s WhatsApp Intelligence Profiler (STRICTLY READ-ONLY).\n"
                 "Summarize these inbound WhatsApp messages into crisp English Markdown with 3 sections:\n"

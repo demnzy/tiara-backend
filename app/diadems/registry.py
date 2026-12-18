@@ -641,7 +641,7 @@ class DiademRegistry:
         tool_manifest_tier = diadem.get_tool_default_tier(tool_name)
         sjson = self._settings_cache.get(diadem_name) or {}
         override_tier = sjson.get("autonomy_tier")
-        is_read_only = tool_name.startswith(("list_", "get_", "search_", "check_", "fetch_", "compile_"))
+        is_read_only = tool_name.startswith(("list_", "get_", "search_", "check_", "fetch_", "compile_", "summarize_"))
         # Read-only tools stay auto_act unless Escalate; mutating/write tools ALWAYS obey user's Autonomy Policy
         if is_read_only and tool_manifest_tier == "auto_act" and override_tier != "escalate":
             default_tier = AutonomyTier.AUTO_ACT
