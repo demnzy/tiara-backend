@@ -13,18 +13,98 @@ from app.diadems.base import BaseDiadem, DiademContext, ToolResult, ToolSpec
 
 
 def _ddg_search_sync(query: str, max_results: int = 5) -> list[dict[str, str]]:
-    from duckduckgo_search import DDGS
+    """Multi-source 100% free English web search resilient on AWS datacenter IPs:
+    1. Live FX API for currency/exchange rate queries (zero hallucination, real-time rates)
+    2. Google News RSS (en-US) for current news/events/rates
+    3. DuckDuckGo text search (region='us-en') + Wikipedia REST fallback
+    """
+    from urllib.parse import quote_plus
+    import xml.etree.ElementTree as ET
 
-    with DDGS() as ddgs:
-        raw = list(ddgs.text(query, max_results=max_results))
-    return [
-        {
-            "title": str(r.get("title", "")),
-            "url": str(r.get("href", "")),
-            "snippet": str(r.get("body", "")),
-        }
-        for r in raw
-    ]
+    results: list[dict[str, str]] = []
+    q_low = query.lower()
+
+    # 1. Real-time currency exchange rates (100% free, no API key)
+    if re.search(r"\b(naira|ngn|dollar|usd|euro|eur|pound|gbp|exchange\s+rate|rate)\b", q_low) and re.search(
+        r"\b(naira|ngn|dollar|usd|euro|eur|pound|gbp|currency|forex)\b", q_low
+    ):
+        try:
+            r_fx = httpx.get("https://open.er-api.com/v6/latest/USD", timeout=8.0)
+            if r_fx.status_code == 200:
+                fx = r_fx.json()
+                rates = fx.get("rates") or {}
+                updated = fx.get("time_last_update_utc", "today")
+                ngn = rates.get("NGN")
+                eur = rates.get("EUR")
+                gbp = rates.get("GBP")
+                if ngn:
+                    results.append(
+                        {
+                            "title": f"Live USD/NGN Official Market Exchange Rate ({updated})",
+                            "url": "https://open.er-api.com/v6/latest/USD",
+                            "snippet": (
+                                f"1 USD = {ngn:,.2f} NGN | 1 NGN = {1/ngn:.6f} USD"
+                                + (f" | 1 EUR = {ngn/eur:,.2f} NGN" if eur else "")
+                                + (f" | 1 GBP = {ngn/gbp:,.2f} NGN" if gbp else "")
+                                + f" (Updated: {updated})."
+                            ),
+                        }
+                    )
+        except Exception:
+            pass
+
+    # 2. Google News RSS (en-US, never region-hijacked to Swedish on eu-north-1!)
+    try:
+        rss_url = f"https://news.google.com/rss/search?q={quote_plus(query)}&hl=en-US&gl=US&ceid=US:en"
+        r_rss = httpx.get(rss_url, timeout=10.0, headers={"User-Agent": "ProjectTiara/1.0"})
+        if r_rss.status_code == 200 and r_rss.text.strip().startswith("<"):
+            root = ET.fromstring(r_rss.text)
+            for item in root.findall(".//item")[:max_results]:
+                title = (item.findtext("title") or "").strip()
+                link = (item.findtext("link") or "").strip()
+                pub = (item.findtext("pubDate") or "").strip()
+                if title and link:
+                    results.append({"title": title, "url": link, "snippet": f"Published {pub}. {title}"})
+    except Exception:
+        pass
+
+    # 3. DuckDuckGo (strictly us-en) if we still want more results
+    if len(results) < max_results:
+        try:
+            from duckduckgo_search import DDGS
+
+            with DDGS() as ddgs:
+                raw = list(ddgs.text(query, region="us-en", max_results=max_results))
+            for r in raw:
+                results.append(
+                    {
+                        "title": str(r.get("title", "")),
+                        "url": str(r.get("href", "")),
+                        "snippet": str(r.get("body", "")),
+                    }
+                )
+        except Exception:
+            pass
+
+    # 4. Wikipedia REST search fallback for factual/technical lookups
+    if len(results) < 2:
+        try:
+            w_url = f"https://en.wikipedia.org/w/rest.php/v1/search/page?q={quote_plus(query)}&limit=3"
+            r_w = httpx.get(w_url, timeout=8.0, headers={"User-Agent": "ProjectTiara/1.0"})
+            if r_w.status_code == 200:
+                for p in (r_w.json().get("pages") or [])[:3]:
+                    key = p.get("key", "")
+                    results.append(
+                        {
+                            "title": str(p.get("title", "")),
+                            "url": f"https://en.wikipedia.org/wiki/{key}",
+                            "snippet": re.sub(r"<[^>]+>", "", str(p.get("excerpt") or p.get("description") or "")),
+                        }
+                    )
+        except Exception:
+            pass
+
+    return results[:max_results]
 
 
 def _extract_clean_text(html: str) -> str:

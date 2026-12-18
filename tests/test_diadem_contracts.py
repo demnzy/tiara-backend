@@ -378,8 +378,9 @@ def test_auto_live_web_search_readonly_whatsapp_digest_and_signal_sniper(tmp_pat
         headers = _auth(client)
         orch = app.state.orchestrator
 
-        # 1. Auto-Live Web Search detection & cited response
+        # 1. Auto-Live Web Search detection & cited response (including reversed word order!)
         assert orch._infer_diadem_intent("what is the current dollar to naira exchange rate today?")[0] == "sourcing"
+        assert orch._infer_diadem_intent("whats the current naira to dollar rate")[0] == "sourcing"
         assert orch._infer_diadem_intent("what is my CGPA?")[0] is None
         r_web = client.post(
             "/v1/chat",

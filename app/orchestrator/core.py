@@ -27,9 +27,10 @@ _EMAIL_ADDR_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _RETRY_RE = re.compile(r"(?i)^(?:try\s+again|retry|redo|do\s+(?:it|that)\s+again|send\s+(?:it|that)\s+again)[.!?]*$")
 _LIVE_WEB_RE = re.compile(
-    r"(?i)\b(latest|today|right\s+now|currently|current\s+(?:price|rate|weather|news|version|score|ceo|president)|"
-    r"exchange\s+rate|dollar\s+to\s+naira|usd\s+to\s+ngn|who\s+won|news\s+about|recent\s+news|"
-    r"search\s+(?:the\s+web|online|google)|look\s+up\s+online|web\s+search|research\s+online)\b"
+    r"(?i)\b(latest|today|right\s+now|currently|current|exchange\s+rate|naira\s+to\s+dollar|"
+    r"dollar\s+to\s+naira|usd\s+to\s+ngn|ngn\s+to\s+usd|who\s+won|news\s+about|recent\s+news|"
+    r"weather\s+in|price\s+of|stock\s+price|search\s+(?:the\s+web|online|google)|"
+    r"look\s+up\s+online|web\s+search|research\s+online)\b"
 )
 
 _SLASH_ALIASES: dict[str, str] = {
