@@ -166,38 +166,76 @@ class WAHAWhatsAppDiadem(BaseDiadem):
             ]
 
             # If webhook logs are empty, also pull a live read-only chat overview directly from WAHA
+            waha_diag: str | None = None
             if not transcript_lines and ctx.settings.waha_tiara_url:
                 try:
                     base_url, api_key, session = self._resolve_endpoint("tiara", ctx.settings)
                     headers = {"X-Api-Key": api_key} if api_key else {}
-                    async with httpx.AsyncClient(timeout=8.0) as client:
+                    async with httpx.AsyncClient(timeout=12.0) as client:
                         ov = await client.get(
                             f"{base_url}/api/{session}/chats/overview",
                             params={"limit": 15},
                             headers=headers,
                         )
-                    if ov.status_code == 200 and ov.content:
-                        chats = ov.json() if isinstance(ov.json(), list) else []
-                        for ch in chats:
-                            name = str(ch.get("name") or ch.get("id") or "Unknown")
-                            last_msg = ch.get("lastMessage") or {}
-                            raw_msg = (last_msg.get("_data") or {}).get("message") or {}
-                            body = str(
-                                last_msg.get("body")
-                                or raw_msg.get("conversation")
-                                or (raw_msg.get("extendedTextMessage") or {}).get("text")
-                                or ""
-                            ).strip()
-                            if body:
-                                transcript_lines.append(f"- [recent] {name}: {body[:240]}")
-                except Exception:
-                    pass
+                        # If WAHA NOWEB store is disabled (HTTP 422), enable it + read-only webhook automatically
+                        if ov.status_code == 422:
+                            cfg_payload: dict[str, Any] = {
+                                "config": {
+                                    "noweb": {"store": {"enabled": True, "fullSync": False}},
+                                    "webhooks": [
+                                        {
+                                            "url": "http://backend:8000/v1/webhooks/waha/personal",
+                                            "events": ["message"],
+                                            **(
+                                                {"hmac": {"key": ctx.settings.waha_webhook_secret}}
+                                                if ctx.settings.waha_webhook_secret
+                                                else {}
+                                            ),
+                                        }
+                                    ],
+                                }
+                            }
+                            put_r = await client.put(
+                                f"{base_url}/api/sessions/{session}",
+                                json=cfg_payload,
+                                headers=headers,
+                            )
+                            if put_r.status_code < 400:
+                                await client.post(f"{base_url}/api/sessions/{session}/restart", headers=headers)
+                                waha_diag = (
+                                    "Enabled WAHA's NOWEB message store & read-only webhook on your paired session and restarted it. "
+                                    "Wait ~5 seconds for sync, then ask again!"
+                                )
+                            else:
+                                waha_diag = f"WAHA NOWEB store is disabled (HTTP 422) and auto-enable returned HTTP {put_r.status_code}: {put_r.text[:160]}"
+                        elif ov.status_code == 200 and ov.content:
+                            chats = ov.json() if isinstance(ov.json(), list) else []
+                            for ch in chats:
+                                name = str(ch.get("name") or ch.get("id") or "Unknown")
+                                last_msg = ch.get("lastMessage") or {}
+                                raw_msg = (last_msg.get("_data") or {}).get("message") or {}
+                                body = str(
+                                    last_msg.get("body")
+                                    or raw_msg.get("conversation")
+                                    or (raw_msg.get("extendedTextMessage") or {}).get("text")
+                                    or ""
+                                ).strip()
+                                if body:
+                                    transcript_lines.append(f"- [recent] {name}: {body[:240]}")
+                        elif ov.status_code >= 400:
+                            waha_diag = f"WAHA chats/overview returned HTTP {ov.status_code}: {ov.text[:160]}"
+                except Exception as exc:
+                    waha_diag = f"WAHA live overview error: {exc}"
 
             if not transcript_lines:
+                msg = (
+                    waha_diag
+                    or f"No inbound personal WhatsApp messages found in the last {hours}h. (Read-only listener active — zero messages sent.)"
+                )
                 return ToolResult(
                     ok=True,
-                    data={"count": 0, "hours": hours},
-                    summary=f"No inbound personal WhatsApp messages found in the last {hours}h. (Read-only listener active — zero messages sent.)",
+                    data={"count": 0, "hours": hours, "diagnostic": waha_diag},
+                    summary=msg,
                 )
 
             transcript = "\n".join(transcript_lines)
