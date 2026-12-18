@@ -468,19 +468,42 @@ class DiademRegistry:
             return {"reachable": False, "session_status": "UNCONFIGURED", "message": "Enter your WAHA Server URL first."}
         headers = {"X-Api-Key": vals["waha_tiara_api_key"]} if vals.get("waha_tiara_api_key") else {}
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            import asyncio
+
+            async with httpx.AsyncClient(timeout=12.0) as client:
                 s_resp = await client.get(f"{url}/api/sessions/{session}", headers=headers)
                 if s_resp.status_code == 404:
+                    await client.post(
+                        f"{url}/api/sessions/start",
+                        json={"name": session},
+                        headers=headers,
+                    )
+                    await asyncio.sleep(2.0)
+                    s_resp = await client.get(f"{url}/api/sessions/{session}", headers=headers)
+                if s_resp.status_code >= 400:
                     return {
                         "reachable": True,
                         "session_status": "NOT_STARTED",
-                        "message": f"WAHA is online, but session '{session}' is not started yet.",
+                        "qr_base64": None,
+                        "message": f"WAHA is online, but session '{session}' returned HTTP {s_resp.status_code}.",
                     }
                 data = s_resp.json() if s_resp.content else {}
                 st = str(data.get("status") or "UNKNOWN")
+                if st in ("STOPPED", "FAILED"):
+                    await client.post(f"{url}/api/sessions/{session}/restart", headers=headers)
+                    for _ in range(4):
+                        await asyncio.sleep(1.5)
+                        s_resp = await client.get(f"{url}/api/sessions/{session}", headers=headers)
+                        data = s_resp.json() if s_resp.content else {}
+                        st = str(data.get("status") or "UNKNOWN")
+                        if st in ("SCAN_QR_CODE", "WORKING"):
+                            break
                 qr_b64 = None
                 if st == "SCAN_QR_CODE":
-                    qr_resp = await client.get(f"{url}/api/{session}/auth/qr", headers=headers)
+                    qr_resp = await client.get(
+                        f"{url}/api/{session}/auth/qr",
+                        headers={**headers, "Accept": "image/png"},
+                    )
                     if qr_resp.status_code == 200 and qr_resp.content:
                         qr_b64 = base64.b64encode(qr_resp.content).decode("ascii")
                 return {
