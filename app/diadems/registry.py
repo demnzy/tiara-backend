@@ -572,6 +572,52 @@ class DiademRegistry:
                 continue
         return tools
 
+    async def infer_diadem_semantically(
+        self, query: str, embedder: Any, threshold: float = 0.62, margin: float = 0.03
+    ) -> str | None:
+        """Zero-hardcoding neural semantic router over every enabled Diadem's live manifest & tools.
+        Generalizes naturally to any phrasing AND automatically routes to newly installed custom MCP Diadems."""
+        import math
+
+        if not query or len(query.split()) < 3:
+            return None
+
+        def _cos(a: list[float], b: list[float]) -> float:
+            dot = sum(x * y for x, y in zip(a, b))
+            na = math.sqrt(sum(x * x for x in a)) or 1.0
+            nb = math.sqrt(sum(y * y for y in b)) or 1.0
+            return dot / (na * nb)
+
+        cache: dict[str, list[float]] = getattr(self, "_diadem_vec_cache", {})
+        q_vec = embedder.embed(query)
+        scored: list[tuple[float, str]] = []
+
+        for name, diadem in self.diadems.items():
+            if not self.is_enabled(name) or name == "brain_dump":
+                continue
+            vec = cache.get(name)
+            if vec is None:
+                try:
+                    tools = await diadem.get_tools()
+                except Exception:
+                    tools = []
+                doc = f"{name.replace('_', ' ')}: {diadem.description}. " + " ".join(
+                    f"{t.name.replace('_', ' ')}: {t.description}" for t in tools
+                )
+                vec = embedder.embed(doc)
+                cache[name] = vec
+            scored.append((_cos(q_vec, vec), name))
+
+        self._diadem_vec_cache = cache
+        if not scored:
+            return None
+        scored.sort(key=lambda x: x[0], reverse=True)
+        top_score, top_name = scored[0]
+        second_score = scored[1][0] if len(scored) > 1 else 0.0
+        if top_score >= threshold and (top_score - second_score) >= margin:
+            return top_name
+        return None
+
     async def retrieve_relevant_tools(
         self,
         query: str,

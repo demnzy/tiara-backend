@@ -341,10 +341,14 @@ class TiaraOrchestrator:
         db.add(MessageLog(channel=channel, direction="inbound", sender=self.settings.owner_name, content=cleaned))
         await db.commit()
 
-        # 0. Explicit `/slash` Diadem invocation OR automatic natural-language Diadem inference
+        # 0. Explicit `/slash` Diadem invocation -> structural/retry inference -> neural semantic embedding router
         slash_diadem, slash_body = self._extract_slash_diadem(cleaned, active_diadem)
         if slash_diadem is None:
             slash_diadem, slash_body = self._infer_diadem_intent(cleaned, history=history)
+        if slash_diadem is None and not re.search(r"\b(my\s+(?:cgpa|gpa|profile|bio|rank|school|university|name))\b", cleaned, re.IGNORECASE):
+            sem_diadem = await self.registry.infer_diadem_semantically(cleaned, self.memory.embedder)
+            if sem_diadem:
+                slash_diadem, slash_body = sem_diadem, cleaned
 
         ctx = self._make_ctx(db)
 
@@ -976,10 +980,14 @@ class TiaraOrchestrator:
             yield f"data: {json.dumps({'type': 'done', **res}, ensure_ascii=False)}\n\n"
             return
 
-        # Parse optional `/diadem` mention OR automatically infer Diadem intent from natural language / 'TRY AGAIN'
+        # Parse optional `/diadem` mention -> structural/retry inference -> neural semantic embedding router
         scoped_diadem, extracted_prompt = self._extract_slash_diadem(cleaned, active_diadem)
         if scoped_diadem is None:
             scoped_diadem, extracted_prompt = self._infer_diadem_intent(cleaned, history=history)
+        if scoped_diadem is None and not re.search(r"\b(my\s+(?:cgpa|gpa|profile|bio|rank|school|university|name))\b", cleaned, re.IGNORECASE):
+            sem_diadem = await self.registry.infer_diadem_semantically(cleaned, self.memory.embedder)
+            if sem_diadem:
+                scoped_diadem, extracted_prompt = sem_diadem, cleaned
         user_prompt = extracted_prompt or (f"Help me with {scoped_diadem}." if scoped_diadem else cleaned)
 
         # Emit immediate status frame so reverse proxies & clients know SSE is alive
