@@ -394,7 +394,10 @@ class TiaraOrchestrator:
 
         if slash_diadem == "__followup__":
             mem_block = await self.memory.build_context_block(db, query=slash_body or cleaned)
-            res = await self._execute_followup_mode(prompt=slash_body or cleaned, history=history, mem_block=mem_block)
+            live_ctx = await self._build_live_planning_context(db, slash_body or cleaned, ctx)
+            res = await self._execute_followup_mode(
+                prompt=slash_body or cleaned, history=history, mem_block=mem_block, live_ctx=live_ctx
+            )
             db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=res["reply"]))
             await db.commit()
             return res
@@ -1085,7 +1088,10 @@ class TiaraOrchestrator:
         if scoped_diadem == "__followup__":
             yield f"data: {json.dumps({'type': 'tool_start', 'diadem': 'followup', 'tool': 'clarify'}, ensure_ascii=False)}\n\n"
             static_dossier = await self.memory.build_static_dossier(db)
-            res = await self._execute_followup_mode(prompt=user_prompt, history=history, mem_block=static_dossier)
+            live_ctx = await self._build_live_planning_context(db, user_prompt, ctx)
+            res = await self._execute_followup_mode(
+                prompt=user_prompt, history=history, mem_block=static_dossier, live_ctx=live_ctx
+            )
             if res.get("followup_card"):
                 yield f"data: {json.dumps({'type': 'followup_card', 'followup': res['followup_card']}, ensure_ascii=False)}\n\n"
             db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=res["reply"]))
@@ -1410,36 +1416,96 @@ class TiaraOrchestrator:
         await db.commit()
         yield f"data: {json.dumps({'type': 'done', 'reply': reply, 'learned_fact_key': None, 'diadem_action': last_diadem_action, 'ui_card': last_ui_card, 'approval_card': last_approval_card}, ensure_ascii=False)}\n\n"
 
+    async def _build_live_planning_context(
+        self,
+        db: AsyncSession,
+        goal: str,
+        ctx: DiademContext,
+    ) -> str:
+        """Fast (<1s) live context snapshot so /plan and /followup are grounded in Tobi's REAL schedule, tasks & notes."""
+        parts: list[str] = []
+
+        # 1. Real pending tasks
+        try:
+            tasks = (
+                await db.execute(select(Task).where(Task.status == "pending").order_by(Task.due_at.asc()).limit(6))
+            ).scalars().all()
+            if tasks:
+                t_lines = [
+                    f"- {t.title} ({t.priority}" + (f", due {t.due_at.strftime('%b %d %H:%M')}" if t.due_at else "") + ")"
+                    for t in tasks
+                ]
+                parts.append("Pending Tasks:\n" + "\n".join(t_lines))
+        except Exception:
+            pass
+
+        # 2. Real upcoming Google Calendar events (next 3 days)
+        try:
+            gcal = self.registry.diadems.get("google_calendar")
+            if gcal and self.registry.is_enabled("google_calendar"):
+                g_res = await gcal.execute_tool("list_events", {"days_ahead": 3, "max_results": 6}, ctx)
+                if g_res.ok and isinstance(g_res.data, dict) and g_res.data.get("events"):
+                    e_lines = [
+                        f"- {e['summary']} ({e.get('start_display') or e.get('start', '')})"
+                        for e in g_res.data["events"][:6]
+                    ]
+                    parts.append("Upcoming Google Calendar:\n" + "\n".join(e_lines))
+        except Exception:
+            pass
+
+        # 3. Relevant Vault notes
+        try:
+            hits = await self.memory.semantic_search(db, query=goal, top_k_notes=3)
+            if hits.get("notes"):
+                n_lines = [f"- {n.title}: {' '.join(n.markdown_body.split())[:100]}" for n in hits["notes"][:3]]
+                parts.append("Relevant Vault Notes:\n" + "\n".join(n_lines))
+        except Exception:
+            pass
+
+        return "\n\n".join(parts)
+
     async def _execute_followup_mode(
         self,
         prompt: str,
         history: list[dict[str, str]] | None = None,
         mem_block: str = "",
+        live_ctx: str = "",
     ) -> dict[str, Any]:
-        """Interactive Follow-Up Mode: ask one crisp clarifying question with 2-4 tappable quick-option pills."""
+        """Context-aware Interactive Follow-Up Interview: asks 1 sharp, grounded question at a time
+        with recommended quick-option pills, then hands off seamlessly to `/plan`."""
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC (%A)")
         sys_p = (
-            f"You are Tiara, {self.settings.owner_name}'s Chief-of-Staff strategist in Follow-Up Mode.\n"
-            "Your job is to ask ONE focused, high-leverage clarifying question to resolve ambiguity before acting.\n"
+            f"You are Tiara, {self.settings.owner_name}'s Chief-of-Staff strategist in Follow-Up Interview Mode.\n"
+            f"Now: {now_iso} (Location: Minna, Nigeria; TZ: WAT).\n"
+            "Use the LIVE CONTEXT below (his real calendar, tasks, notes, profile) to ask ONE razor-sharp, high-leverage "
+            "clarifying question that genuinely shapes the final plan — NEVER ask generic filler questions.\n"
+            "If the conversation history already answers the key questions (2+ follow-up turns), set `ready_for_plan` to true "
+            "and summarize the aligned scope.\n"
             "Output ONLY valid JSON in English:\n"
-            '{"question": "<concise clarifying question>", '
-            '"options": ["(Recommended) <best default option>", "<alternative 2>", "<alternative 3>"], '
-            '"context_note": "<optional 1-sentence why this matters>"}\n'
-            + (mem_block or "")
+            '{"question": "<specific, context-grounded clarifying question>", '
+            '"options": ["(Recommended) <smart default tailored to his context>", "<concrete alternative 2>", "<concrete alternative 3>"], '
+            '"context_note": "<1 concise sentence referencing his real schedule/tasks explaining why this matters>", '
+            '"ready_for_plan": false, '
+            '"plan_prompt": "<exact /plan command summarizing everything agreed so far>"}\n'
+            + (f"\n[LIVE_CONTEXT]\n{live_ctx}\n" if live_ctx else "")
+            + (f"\n{mem_block}\n" if mem_block else "")
         )
         msgs: list[dict[str, Any]] = [{"role": "system", "content": sys_p}]
         if history:
-            msgs.extend(history[-4:])
+            msgs.extend(history[-6:])
         msgs.append({"role": "user", "content": prompt})
 
-        question = f"Before I act on **{prompt[:80]}**, which direction would you prefer?"
+        question = f"Before I design your plan for **{prompt[:80]}**, what is your top priority or constraint?"
         options = [
-            "(Recommended) Build a step-by-step plan first",
-            "Execute the fastest direct action now",
-            "Save it as a Vault note to revisit later",
+            "(Recommended) Prioritize highest-impact items around my current calendar",
+            "Keep it lightweight and focused (2-3 hours max)",
+            "Go deep & comprehensive with time-blocks",
         ]
         context_note = ""
+        ready_for_plan = False
+        plan_prompt = f"/plan {prompt}"
         try:
-            raw = await self.llm.chat(messages=msgs, role="agent", temperature=0.25, max_tokens=220, json_mode=True)
+            raw = await self.llm.chat(messages=msgs, role="agent", temperature=0.25, max_tokens=280, json_mode=True)
             parsed = json.loads(raw)
             if isinstance(parsed, dict):
                 if parsed.get("question"):
@@ -1447,6 +1513,11 @@ class TiaraOrchestrator:
                 if isinstance(parsed.get("options"), list) and len(parsed["options"]) >= 2:
                     options = [str(o).strip() for o in parsed["options"][:4] if str(o).strip()]
                 context_note = str(parsed.get("context_note") or "").strip()
+                ready_for_plan = bool(parsed.get("ready_for_plan", False))
+                if parsed.get("plan_prompt"):
+                    plan_prompt = str(parsed["plan_prompt"]).strip()
+                    if not plan_prompt.startswith("/plan"):
+                        plan_prompt = f"/plan {plan_prompt}"
         except Exception:
             pass
 
@@ -1456,6 +1527,8 @@ class TiaraOrchestrator:
             "options": options,
             "context_note": context_note,
             "context_prompt": prompt,
+            "ready_for_plan": ready_for_plan,
+            "plan_prompt": plan_prompt,
         }
         return {
             "reply": reply,
@@ -1472,43 +1545,50 @@ class TiaraOrchestrator:
         history: list[dict[str, str]] | None = None,
         mem_block: str = "",
     ) -> dict[str, Any]:
-        """Multi-Step Plan Builder: fast compact tool catalog -> real 2-5 step chained plan."""
-        # Compact tool cheat sheet (~180 tokens vs 1,500+) so 7B CPU generates rich plans in ~18-25s!
+        """Context-Grounded Multi-Step Plan Builder: reads live Calendar/Tasks/Notes first,
+        then designs a concrete, tailored 3-5 step executable plan."""
+        ctx = self._make_ctx(db)
+        live_ctx = await self._build_live_planning_context(db, goal, ctx)
+
         compact_catalog = (
-            "- sourcing.web_search(query) — live web search for routes, prices, weather, facts\n"
-            "- sourcing.research_and_save(topic) — search web & save cited Markdown brief to Vault\n"
-            "- google_calendar.list_events(days_ahead) — check existing schedule\n"
-            "- google_calendar.create_event(summary, start_iso, location) — schedule event (approval)\n"
-            "- tasks_calendar.create_task(title, due_text, priority) — add task/checklist item\n"
-            "- notetaker.save_note(title, markdown_body, tags) — save structured Markdown note\n"
-            "- email.list_unread(limit) — check unread emails\n"
-            "- email.send_email(to, subject, body) — draft/send email (approval)\n"
-            "- waha_whatsapp.summarize_inbox(hours) — read-only WhatsApp digest\n"
-            "- signal_sniper.create_watch(name, target, watch_for) — 24/7 web change watch"
+            "- tasks_calendar.create_task(title, due_text, priority, subtasks) — create task/study block\n"
+            "- google_calendar.create_event(summary, start_iso, end_iso, location) — schedule time-block (approval)\n"
+            "- google_calendar.list_events(days_ahead) — inspect calendar\n"
+            "- notetaker.save_note(title, markdown_body, tags) — save full structured timetable/plan in Vault\n"
+            "- sourcing.web_search(query) — ONLY if live external info (routes, prices, weather, facts) is genuinely needed\n"
+            "- sourcing.research_and_save(topic) — research external topic & save cited brief\n"
+            "- email.list_unread(limit) / email.send_email(to, subject, body)\n"
+            "- waha_whatsapp.summarize_inbox(hours) / signal_sniper.create_watch(name, target, watch_for)"
         )
 
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC (%A)")
         sys_p = (
-            f"You are Tiara, {self.settings.owner_name}'s Chief-of-Staff Planner (Location: Minna, Nigeria; TZ: WAT).\n"
+            f"You are Tiara, {self.settings.owner_name}'s Chief-of-Staff Planner (300L Mechatronics Engineering, FUTMinna, Minna, Nigeria; TZ: WAT).\n"
             f"Now: {now_iso}.\n"
-            "Create a practical 3 to 5 step executable plan using ONLY the tools below.\n"
+            "Design a genuinely smart, tailored 3 to 5 step executable plan grounded in [LIVE_CONTEXT] below.\n"
+            "RULES:\n"
+            "- Respect existing calendar events in [LIVE_CONTEXT] — NEVER double-book.\n"
+            "- ONLY use `sourcing.web_search` if the goal actually needs external real-world info (travel, prices, news). For a study plan or task sprint, use `tasks_calendar.create_task`, `google_calendar.create_event`, and `notetaker.save_note`!\n"
+            "- Write real, specific `title`, `detail`, and concrete `args` (e.g. actual time blocks and a full Markdown schedule in `markdown_body`).\n"
+            "- Use exact `diadem` names from the tool list (`tasks_calendar`, `google_calendar`, `notetaker`, `sourcing`, `email`, `waha_whatsapp`, `signal_sniper`).\n"
             "Output ONLY valid JSON in English:\n"
-            '{"title": "<short title>", "overview": "<2-sentence summary of the plan>", "steps": [\n'
-            '  {"title": "<clear step action>", "detail": "<what this step will produce/check>", '
-            '"diadem": "<diadem>", "tool": "<tool>", "args": {...}, "depends_on_previous": false}\n'
+            '{"title": "<crisp plan title>", "overview": "<2-3 sentence tailored strategy referencing his real schedule/priorities>", "steps": [\n'
+            '  {"title": "<specific step>", "detail": "<exact concrete deliverable/time-block>", '
+            '"diadem": "<exact_diadem>", "tool": "<exact_tool>", "args": {...}, "depends_on_previous": false}\n'
             "]}\n"
-            f"Tools:\n{compact_catalog}"
+            f"Tools:\n{compact_catalog}\n"
+            + (f"\n[LIVE_CONTEXT]\n{live_ctx}\n" if live_ctx else "")
         )
         msgs: list[dict[str, Any]] = [{"role": "system", "content": sys_p}]
         if history:
-            msgs.extend(history[-2:])
+            msgs.extend(history[-4:])
         msgs.append({"role": "user", "content": goal})
 
         title = f"Plan: {goal[:60]}"
         overview = ""
         steps: list[dict[str, Any]] = []
         try:
-            raw = await self.llm.chat(messages=msgs, role="agent", temperature=0.2, max_tokens=380, json_mode=True)
+            raw = await self.llm.chat(messages=msgs, role="agent", temperature=0.22, max_tokens=480, json_mode=True)
             parsed = json.loads(raw)
             if isinstance(parsed, dict):
                 if parsed.get("title"):
@@ -1517,23 +1597,36 @@ class TiaraOrchestrator:
                 for idx, st in enumerate((parsed.get("steps") or [])[:5], start=1):
                     if not isinstance(st, dict):
                         continue
-                    d_name = str(st.get("diadem") or "").strip()
-                    t_name = str(st.get("tool") or "").strip()
-                    if "." in t_name and not d_name:
-                        d_name, t_name = t_name.split(".", 1)
+                    raw_d = str(st.get("diadem") or "").strip().lower()
+                    raw_t = str(st.get("tool") or "").strip()
+                    if "." in raw_t:
+                        p_d, raw_t = raw_t.split(".", 1)
+                        if not raw_d:
+                            raw_d = p_d.strip().lower()
+                    # Resolve aliases (`tasks` -> `tasks_calendar`, `calendar` -> `google_calendar`, `notes` -> `notetaker`)
+                    d_name = _SLASH_ALIASES.get(raw_d, raw_d)
+                    if d_name not in self.registry.diadems:
+                        # Infer diadem from tool name if model omitted or misspelled diadem
+                        for cand_d, cand_inst in self.registry.diadems.items():
+                            if cand_d == "brain_dump":
+                                continue
+                            cand_tools = {t.name for t in await cand_inst.get_tools()}
+                            if raw_t in cand_tools:
+                                d_name = cand_d
+                                break
                     if d_name not in self.registry.diadems:
                         continue
                     is_write = not (
-                        t_name.startswith(("list_", "get_", "search_", "check_", "fetch_", "compile_", "summarize_", "read_"))
-                        or t_name in ("draft_reply_suggestion", "create_task", "save_note", "create_watch", "web_search", "research_and_save")
+                        raw_t.startswith(("list_", "get_", "search_", "check_", "fetch_", "compile_", "summarize_", "read_"))
+                        or raw_t in ("draft_reply_suggestion", "create_task", "save_note", "create_watch", "web_search", "research_and_save")
                     )
                     steps.append(
                         {
-                            "index": idx,
-                            "title": str(st.get("title") or f"Run {d_name}.{t_name}").strip(),
+                            "index": len(steps) + 1,
+                            "title": str(st.get("title") or f"Run {d_name}.{raw_t}").strip(),
                             "detail": str(st.get("detail") or "").strip(),
                             "diadem": d_name,
-                            "tool": t_name,
+                            "tool": raw_t,
                             "args": st.get("args") if isinstance(st.get("args"), dict) else {},
                             "depends_on_previous": bool(st.get("depends_on_previous", False)),
                             "requires_approval": is_write,
@@ -1548,11 +1641,11 @@ class TiaraOrchestrator:
             steps = [
                 {
                     "index": 1,
-                    "title": f"Research live info for '{goal[:50]}'",
-                    "detail": "Run a live web search for up-to-date details and logistics.",
-                    "diadem": "sourcing",
-                    "tool": "web_search",
-                    "args": {"query": goal},
+                    "title": f"Create core action task for '{goal[:45]}'",
+                    "detail": "Add a high-priority task to anchor your schedule.",
+                    "diadem": "tasks_calendar",
+                    "tool": "create_task",
+                    "args": {"title": title, "due_text": "tomorrow", "priority": "high"},
                     "depends_on_previous": False,
                     "requires_approval": False,
                     "status": "pending",
@@ -1560,24 +1653,12 @@ class TiaraOrchestrator:
                 },
                 {
                     "index": 2,
-                    "title": "Check tomorrow's Google Calendar schedule",
-                    "detail": "Verify any conflicts or existing commitments.",
-                    "diadem": "google_calendar",
-                    "tool": "list_events",
-                    "args": {"days_ahead": 3},
-                    "depends_on_previous": False,
-                    "requires_approval": False,
-                    "status": "pending",
-                    "summary": "",
-                },
-                {
-                    "index": 3,
-                    "title": f"Save structured plan note: {title[:45]}",
-                    "detail": "Compile findings and schedule into a clean Vault note.",
+                    "title": f"Save structured plan in Vault: {title[:45]}",
+                    "detail": "Save a clean Markdown checklist & timeline in Notetaker.",
                     "diadem": "notetaker",
                     "tool": "save_note",
-                    "args": {"title": title, "markdown_body": f"Goal: {goal}", "tags": ["plan"]},
-                    "depends_on_previous": True,
+                    "args": {"title": title, "markdown_body": f"## {title}\n\nGoal: {goal}\n\n{overview}", "tags": ["plan"]},
+                    "depends_on_previous": False,
                     "requires_approval": False,
                     "status": "pending",
                     "summary": "",
