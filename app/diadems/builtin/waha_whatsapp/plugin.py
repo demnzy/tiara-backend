@@ -211,8 +211,12 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                         elif ov.status_code == 200 and ov.content:
                             chats = ov.json() if isinstance(ov.json(), list) else []
                             for ch in chats:
-                                name = str(ch.get("name") or ch.get("id") or "Unknown")
+                                chat_id_str = str(ch.get("id") or "")
+                                name = str(ch.get("name") or chat_id_str or "Unknown")
+                                kind = "Group" if chat_id_str.endswith("@g.us") else "DM"
                                 last_msg = ch.get("lastMessage") or {}
+                                if last_msg.get("fromMe") is True:
+                                    continue  # Tobi sent the last message; not an incoming message
                                 raw_msg = (last_msg.get("_data") or {}).get("message") or {}
                                 body = str(
                                     last_msg.get("body")
@@ -221,7 +225,8 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                                     or ""
                                 ).strip()
                                 if body:
-                                    transcript_lines.append(f"- [recent] {name}: {body[:240]}")
+                                    clean_body = " ".join(body.split())[:260]
+                                    transcript_lines.append(f'- [{kind}] {name}: "{clean_body}"')
                         elif ov.status_code >= 400:
                             waha_diag = f"WAHA chats/overview returned HTTP {ov.status_code}: {ov.text[:160]}"
                 except Exception as exc:
@@ -240,20 +245,24 @@ class WAHAWhatsAppDiadem(BaseDiadem):
 
             transcript = "\n".join(transcript_lines)
             sys_p = (
-                f"You are Tiara, {ctx.settings.owner_name}'s WhatsApp Intelligence Profiler (STRICTLY READ-ONLY).\n"
-                "Summarize these inbound WhatsApp messages into crisp English Markdown with 3 sections:\n"
-                "### Urgent / Action Needed\n### Open Loops & Follow-ups\n### Casual & Group TL;DR\n"
-                "Be concise, highlight senders and deadlines, and never invent messages not listed."
+                f"You are Tiara, {ctx.settings.owner_name}'s strictly factual WhatsApp Intelligence Profiler (READ-ONLY).\n"
+                "STRICT GROUNDING RULES:\n"
+                "- Report ONLY what is literally written in the messages below. NEVER invent deadlines, tasks, venues, or action items that are not explicitly stated.\n"
+                "- If a message is just casual chat, a meme, football banter, or a broadcast/announcement, put it under 'Casual & Group Broadcasts' — NOT 'Urgent'.\n"
+                "- If there are NO truly urgent messages, write '- None.' under Urgent.\n"
+                "- Include a short verbatim quote from the actual message for each item so Tobi can verify it.\n"
+                "Format strictly in English Markdown with:\n"
+                "### Urgent / Direct Requests\n### Casual & Group Broadcasts"
             )
             try:
                 digest = await ctx.llm.chat(
                     messages=[{"role": "system", "content": sys_p}, {"role": "user", "content": transcript}],
                     role="agent",
-                    temperature=0.2,
-                    max_tokens=360,
+                    temperature=0.1,
+                    max_tokens=420,
                 )
             except Exception:
-                digest = f"### Inbound WhatsApp Messages ({len(rows)} in last {hours}h)\n" + transcript
+                digest = f"### Recent WhatsApp Messages ({len(transcript_lines)})\n" + transcript
 
             return ToolResult(
                 ok=True,
