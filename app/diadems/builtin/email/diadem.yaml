@@ -7,5 +7,15 @@ enabled_by_default: true
 tools:
   list_unread:
     default_tier: auto_act
+  search_emails:
+    default_tier: auto_act
+  read_email:
+    default_tier: auto_act
+  summarize_inbox:
+    default_tier: auto_act
+  mark_as_read:
+    default_tier: auto_act
   send_email:
+    default_tier: draft_approve
+  reply_to_email:
     default_tier: draft_approve

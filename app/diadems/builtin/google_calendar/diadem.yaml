@@ -11,3 +11,7 @@ tools:
     default_tier: auto_act
   create_event:
     default_tier: draft_approve
+  update_event:
+    default_tier: draft_approve
+  delete_event:
+    default_tier: draft_approve

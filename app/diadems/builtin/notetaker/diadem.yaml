@@ -7,6 +7,12 @@ enabled_by_default: true
 tools:
   save_note:
     default_tier: auto_act
+  update_note:
+    default_tier: auto_act
+  append_to_note:
+    default_tier: auto_act
+  ingest_url_to_note:
+    default_tier: auto_act
   search_notes:
     default_tier: auto_act
   list_notes:

@@ -31,14 +31,25 @@ async def send_due_task_reminders(ctx: dict) -> int:
         for t in tasks:
             due = t.due_at if t.due_at.tzinfo else t.due_at.replace(tzinfo=timezone.utc)
             delta_min = (due - now).total_seconds() / 60.0
+            already = set(int(x) for x in (t.reminded_offsets or []))
+            changed = False
             for offset in (t.reminder_offsets_min or [60]):
-                if (offset - 5) <= delta_min <= (offset + 5):
+                off_int = int(offset)
+                if off_int in already:
+                    continue
+                if (off_int - 5) <= delta_min <= (off_int + 5):
                     await waha.execute_tool(
                         "send_owner_message",
-                        {"text": f"Reminder ({int(offset)}m left): {t.title} [{t.priority.upper()}]"},
+                        {"text": f"Reminder ({off_int}m left): {t.title} [{t.priority.upper()}]"},
                         DiademContext(db=db, memory=ctx["memory"], llm=ctx["llm"], settings=settings),
                     )
+                    already.add(off_int)
+                    changed = True
                     sent += 1
+            if changed:
+                t.reminded_offsets = sorted(already)
+        if sent:
+            await db.commit()
     return sent
 
 
@@ -116,7 +127,7 @@ class WorkerSettings:
     functions = [send_due_task_reminders, run_daily_briefing, nightly_memory_consolidation, run_signal_sniper_checks]
     cron_jobs = [
         cron(send_due_task_reminders, minute={0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55}),
-        cron(run_daily_briefing, hour={7}, minute={30}),
+        cron(run_daily_briefing, hour={6}, minute={30}),  # 07:30 Africa/Lagos (WAT = UTC+1)
         cron(nightly_memory_consolidation, hour={2}, minute={0}),
         cron(run_signal_sniper_checks, hour={0, 6, 12, 18}, minute={10}),
     ]

@@ -242,7 +242,7 @@ def test_tool_errors_surface_clearly_and_briefing_returns_real_text(tmp_path: Pa
         rb = client.post("/v1/chat", json={"message": "/briefing"}, headers=headers)
         assert rb.status_code == 200
         assert "Tiara Briefing" in rb.json()["reply"]
-        assert "Tasks Pending" in rb.json()["reply"]
+        assert "Tasks" in rb.json()["reply"]
 
         # 2. Failed tool execution surfaces the real error message, never "Ran create_event"
         fake_llm.next_json = json.dumps(
@@ -473,3 +473,178 @@ def test_auto_live_web_search_readonly_whatsapp_digest_and_signal_sniper(tmp_pat
         assert "ETH Zurich SSRF" in r_list.json()["result"]["summary"]
 
 
+
+
+def test_email_mime_decoding_html_fallback_and_formatted_summary() -> None:
+    """EmailDiadem decodes RFC-2047 headers, extracts HTML-only bodies, and never hides unread list."""
+    from email.message import EmailMessage
+    from app.diadems.builtin.email.plugin import _decode_mime_header, _parse_email_summary
+
+    assert _decode_mime_header("=?UTF-8?B?SGVsbG8gVG9iaSDwn5qA?=") == "Hello Tobi 🚀"
+
+    msg = EmailMessage()
+    msg["From"] = "=?UTF-8?B?RHIuIEJlbGxv?= <bello@futminna.edu.ng>"
+    msg["Subject"] = "=?UTF-8?B?RGVhZGxpbmUgVXBkYXRl?="
+    msg.add_alternative("<html><body><p>Submit the <b>lab report</b> by Friday.</p></body></html>", subtype="html")
+    parsed = _parse_email_summary(b"42", msg.as_bytes())
+    assert "Dr. Bello" in parsed["from"]
+    assert parsed["subject"] == "Deadline Update"
+    assert "Submit the lab report by Friday." in parsed["snippet"]
+
+
+def test_recurring_task_spawning_and_subtask_mutations(tmp_path: Path) -> None:
+    """Completing a WEEKLY recurring task spawns the next occurrence; subtasks can be added & toggled."""
+    app, _, _ = _make_app(tmp_path)
+    with TestClient(app) as client:
+        headers = _auth(client)
+        r_create = client.post(
+            "/v1/diadems/tasks_calendar/tools/create_task",
+            json={
+                "args": {
+                    "title": "Weekly PyTorch Lab Sync",
+                    "due_text": "tomorrow 3pm",
+                    "priority": "high",
+                    "recurrence_rrule": "FREQ=WEEKLY",
+                }
+            },
+            headers=headers,
+        )
+        assert r_create.status_code == 200
+        task_id = r_create.json()["result"]["data"]["id"]
+
+        r_sub = client.post(
+            "/v1/diadems/tasks_calendar/tools/add_subtask",
+            json={"args": {"task_id": task_id, "title": "Prepare benchmark slides"}},
+            headers=headers,
+        )
+        assert r_sub.status_code == 200
+        assert len(r_sub.json()["result"]["data"]["subtasks"]) == 1
+
+        r_tog = client.post(
+            "/v1/diadems/tasks_calendar/tools/toggle_subtask",
+            json={"args": {"task_id": task_id, "subtask_index": 0}},
+            headers=headers,
+        )
+        assert r_tog.status_code == 200
+        assert r_tog.json()["result"]["data"]["subtasks"][0]["done"] is True
+
+        r_done = client.post(
+            "/v1/diadems/tasks_calendar/tools/complete_task",
+            json={"args": {"task_id": task_id}},
+            headers=headers,
+        )
+        assert r_done.status_code == 200
+        assert r_done.json()["result"]["data"].get("next_occurrence_id")
+        all_tasks = client.get("/v1/tasks", headers=headers).json()
+        assert len([t for t in all_tasks if t["title"] == "Weekly PyTorch Lab Sync"]) == 2
+
+
+def test_notetaker_update_append_and_formatted_search(tmp_path: Path) -> None:
+    """Notetaker supports update_note, append_to_note, and returns formatted Markdown hits on search_notes."""
+    app, _, _ = _make_app(tmp_path)
+    with TestClient(app) as client:
+        headers = _auth(client)
+        r_save = client.post(
+            "/v1/diadems/notetaker/tools/save_note",
+            json={"args": {"title": "ETH Zurich Prep", "markdown_body": "Draft SOP outline.", "tags": ["grad"]}},
+            headers=headers,
+        )
+        nid = r_save.json()["result"]["data"]["id"]
+
+        r_app = client.post(
+            "/v1/diadems/notetaker/tools/append_to_note",
+            json={"args": {"note_id": nid, "content": "- Ask Prof. Adeyemi for LOR"}},
+            headers=headers,
+        )
+        assert r_app.status_code == 200
+        assert "Prof. Adeyemi" in r_app.json()["result"]["data"]["markdown_body"]
+
+        r_search = client.post(
+            "/v1/diadems/notetaker/tools/search_notes",
+            json={"args": {"query": "ETH Zurich"}},
+            headers=headers,
+        )
+        assert r_search.status_code == 200
+        assert "ETH Zurich Prep" in r_search.json()["result"]["summary"]
+
+
+def test_whatsapp_status_filter_search_and_readonly_draft_suggestion(tmp_path: Path) -> None:
+    """WhatsApp webhook drops status@broadcast & @newsletter; search_messages and draft_reply_suggestion stay read-only."""
+    import hashlib
+    import hmac
+
+    app, _, _ = _make_app(tmp_path)
+    with TestClient(app) as client:
+        headers = _auth(client)
+        app.state.settings.waha_personal_enabled = True
+        secret = app.state.settings.waha_webhook_secret
+
+        # Status broadcast MUST be ignored at webhook ingest
+        st_raw = json.dumps(
+            {"event": "message", "payload": {"from": "status@broadcast", "fromMe": False, "body": "Random status"}}
+        ).encode()
+        st_sig = hmac.new(secret.encode(), st_raw, hashlib.sha512).hexdigest()
+        r_st = client.post("/v1/webhooks/waha/personal", content=st_raw, headers={"X-Webhook-Hmac": st_sig})
+        assert r_st.status_code == 200
+        assert r_st.json().get("ignored") is True
+
+        # Real DM gets logged and found by search_messages
+        dm_raw = json.dumps(
+            {
+                "event": "message",
+                "payload": {
+                    "from": "2348099998888@c.us",
+                    "fromMe": False,
+                    "body": "Bro bring the ESP32 board to lab tomorrow",
+                    "_data": {"notifyName": "Chima"},
+                },
+            }
+        ).encode()
+        dm_sig = hmac.new(secret.encode(), dm_raw, hashlib.sha512).hexdigest()
+        assert client.post("/v1/webhooks/waha/personal", content=dm_raw, headers={"X-Webhook-Hmac": dm_sig}).status_code == 200
+
+        r_srch = client.post(
+            "/v1/diadems/waha_whatsapp/tools/search_messages",
+            json={"args": {"query": "ESP32"}},
+            headers=headers,
+        )
+        assert r_srch.status_code == 200
+        assert "Chima" in r_srch.json()["result"]["summary"]
+
+
+def test_signal_sniper_ignores_trivial_noise_and_alerts_on_material_change(tmp_path: Path, monkeypatch) -> None:
+    """Signal Sniper skips <4% timestamp churn and creates Alert Note only when material content changes."""
+    from app.diadems.builtin.signal_sniper import plugin as sniper_plugin
+
+    snapshots = iter(
+        [
+            ("ETH Zurich SSRF 2026 Portal. Applications closed. Updated 01:00 UTC. " * 4, "hash1"),
+            ("ETH Zurich SSRF 2026 Portal. Applications closed. Updated 01:05 UTC. " * 4, "hash2"),
+            ("BREAKING: ETH Zurich SSRF 2026 Applications are NOW OPEN! Submit by Feb 15.", "hash3"),
+        ]
+    )
+
+    async def _fake_fetch(target: str, mode: str) -> tuple[str, str]:
+        return next(snapshots)
+
+    monkeypatch.setattr(sniper_plugin, "_fetch_signal_snapshot", _fake_fetch)
+
+    app, _, _ = _make_app(tmp_path)
+    with TestClient(app) as client:
+        headers = _auth(client)
+        r_w = client.post(
+            "/v1/diadems/signal_sniper/tools/create_watch",
+            json={"args": {"name": "ETH SSRF", "target": "https://ethz.ch/ssrf", "watch_for": "applications are now open"}},
+            headers=headers,
+        )
+        assert r_w.status_code == 200
+
+        # Check 1: trivial timestamp churn -> 0 alerts
+        c1 = client.post("/v1/diadems/signal_sniper/tools/check_watches_now", json={"args": {}}, headers=headers)
+        assert c1.status_code == 200
+        assert len(c1.json()["result"]["data"]["changed"]) == 0
+
+        # Check 2: material change matching watch_for -> 1 alert!
+        c2 = client.post("/v1/diadems/signal_sniper/tools/check_watches_now", json={"args": {}}, headers=headers)
+        assert c2.status_code == 200
+        assert len(c2.json()["result"]["data"]["changed"]) == 1

@@ -44,11 +44,19 @@ async def init_db() -> None:
         if engine.dialect.name == "postgresql":
             await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
         await conn.run_sync(Base.metadata.create_all)
-        # Lightweight additive migration for existing SQLite dev DBs
-        if engine.dialect.name == "sqlite":
-            cols = [row[1] for row in (await conn.execute(text("PRAGMA table_info(tasks)"))).fetchall()]
-            if "subtasks" not in cols:
+        # Lightweight idempotent additive migrations for existing PostgreSQL & SQLite DBs
+        if engine.dialect.name == "postgresql":
+            await conn.execute(text("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS reminded_offsets JSON DEFAULT '[]'"))
+            await conn.execute(text("ALTER TABLE signal_watches ADD COLUMN IF NOT EXISTS watch_for TEXT DEFAULT ''"))
+        elif engine.dialect.name == "sqlite":
+            task_cols = [row[1] for row in (await conn.execute(text("PRAGMA table_info(tasks)"))).fetchall()]
+            if "subtasks" not in task_cols:
                 await conn.execute(text("ALTER TABLE tasks ADD COLUMN subtasks JSON DEFAULT '[]'"))
+            if "reminded_offsets" not in task_cols:
+                await conn.execute(text("ALTER TABLE tasks ADD COLUMN reminded_offsets JSON DEFAULT '[]'"))
+            sw_cols = [row[1] for row in (await conn.execute(text("PRAGMA table_info(signal_watches)"))).fetchall()]
+            if "watch_for" not in sw_cols:
+                await conn.execute(text("ALTER TABLE signal_watches ADD COLUMN watch_for TEXT DEFAULT ''"))
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:

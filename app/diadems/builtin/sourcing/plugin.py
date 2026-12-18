@@ -180,15 +180,38 @@ class SourcingDiadem(BaseDiadem):
             search_res = await self.execute_tool("web_search", {"query": topic, "max_results": int(args.get("max_results", 5))}, ctx)
             if not search_res.ok:
                 return search_res
-            bullets = "\n".join(
-                f"- [{r['title']}]({r['url']}): {r['snippet']}" for r in search_res.data.get("results", [])
-            )
-            md = f"## Sourcing Research: {topic}\n\n{bullets}"
-            emb = ctx.memory.embedder.embed(f"{topic} {bullets}")
+            results = search_res.data.get("results", [])
+            bullets = "\n".join(f"- [{r['title']}]({r['url']}): {r['snippet']}" for r in results)
+            md = f"## Research Brief: {topic}\n\n{bullets}"
+            try:
+                synth = await ctx.llm.chat(
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": (
+                                "Synthesize the live web search results below into a crisp, cited English Markdown research brief "
+                                "with key findings and source links. Report ONLY facts present in the results."
+                            ),
+                        },
+                        {"role": "user", "content": f"Topic: {topic}\n\nResults:\n{bullets}"},
+                    ],
+                    role="agent",
+                    temperature=0.2,
+                    max_tokens=450,
+                )
+                if synth.strip():
+                    md = f"{synth.strip()}\n\n### Sources\n" + "\n".join(f"- [{r['title']}]({r['url']})" for r in results if r.get("url"))
+            except Exception:
+                pass
+            emb = ctx.memory.embedder.embed(f"{topic} {md[:1200]}")
             note = Note(title=f"Research: {topic}", markdown_body=md, tags=["sourcing", "research"], source_type="sourcing", embedding=emb)
             ctx.db.add(note)
             await ctx.db.commit()
             await ctx.db.refresh(note)
-            return ToolResult(ok=True, data={"note_id": note.id, "markdown": md}, summary=f"Saved sourcing report for '{topic}'.")
+            return ToolResult(
+                ok=True,
+                data={"id": note.id, "note_id": note.id, "title": note.title, "markdown_body": note.markdown_body, "tags": note.tags},
+                summary=f"Saved cited research brief **{note.title}** to your Vault.",
+            )
 
         return ToolResult(ok=False, error=f"Unknown tool {tool_name!r}")

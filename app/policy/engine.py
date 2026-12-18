@@ -171,11 +171,23 @@ class AutonomyPolicyEngine:
         if edited_text and edited_text.strip() and final_text != original_draft and original_draft:
             item.status = "edited_approved"
             item.draft_text = final_text
-            # Update text field in tool_args if present
+            # Update text field in tool_args if present (and parse To:/Subject: headers for emails)
             updated_args = dict(item.tool_args or {})
-            for text_key in ("text", "body", "message", "reply_text"):
-                if text_key in updated_args:
-                    updated_args[text_key] = final_text
+            if item.tool_name in ("send_email", "reply_to_email") and (
+                final_text.startswith("To:") or final_text.startswith("Subject:")
+            ):
+                header_part, _, body_part = final_text.partition("\n\n")
+                for hline in header_part.splitlines():
+                    if hline.lower().startswith("to:"):
+                        updated_args["to"] = hline.split(":", 1)[1].strip()
+                    elif hline.lower().startswith("subject:"):
+                        updated_args["subject"] = hline.split(":", 1)[1].strip()
+                if body_part.strip():
+                    updated_args["body"] = body_part.strip()
+            else:
+                for text_key in ("text", "body", "message", "reply_text"):
+                    if text_key in updated_args:
+                        updated_args[text_key] = final_text
             item.tool_args = updated_args
 
             # Closed-Loop Edit-to-DPO Flywheel: capture (context, rejected_draft, chosen_edit)

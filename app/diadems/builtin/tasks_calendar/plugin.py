@@ -45,8 +45,30 @@ _MONTHS = {
 }
 
 
+_WAT = timezone(timedelta(hours=1))  # Africa/Lagos (UTC+1)
+
+
+def _next_recurrence_dt(current: datetime | None, rrule: str | None) -> datetime | None:
+    """Spawn the next due datetime for DAILY, WEEKLY, or MONTHLY recurrence rules."""
+    if not rrule:
+        return None
+    rule = rrule.upper()
+    base = current or datetime.now(_WAT)
+    if "DAILY" in rule:
+        return base + timedelta(days=1)
+    if "WEEKLY" in rule:
+        return base + timedelta(weeks=1)
+    if "MONTHLY" in rule:
+        month = base.month + 1
+        year = base.year + (1 if month > 12 else 0)
+        month = 1 if month > 12 else month
+        day = min(base.day, 28)
+        return base.replace(year=year, month=month, day=day)
+    return None
+
+
 def parse_due_datetime(due_iso: str | None = None, due_text: str | None = None) -> datetime | None:
-    """Parse ISO-8601, calendar dates ('Dec 20', '2026-12-20', '20/12/2026'), or natural deadlines."""
+    """Parse ISO-8601, calendar dates ('Dec 20', '2026-12-20', '20/12/2026'), or natural deadlines in WAT."""
     for candidate in (due_iso, due_text):
         if candidate:
             try:
@@ -55,14 +77,14 @@ def parse_due_datetime(due_iso: str | None = None, due_text: str | None = None) 
                     dt = datetime.fromisoformat(raw_c.replace("Z", "+00:00"))
                     if dt.hour == 0 and dt.minute == 0 and len(raw_c) == 10:
                         dt = dt.replace(hour=17, minute=0)
-                    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+                    return dt if dt.tzinfo else dt.replace(tzinfo=_WAT)
             except ValueError:
                 pass
 
     if not due_text:
         return None
     low = due_text.strip().lower()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(_WAT)
 
     m_in = re.search(r"in\s+(\d+)\s+(minute|min|hour|hr|day|week|wk)s?", low)
     if m_in:
@@ -221,10 +243,46 @@ class TasksCalendarDiadem(BaseDiadem):
             ),
             ToolSpec(
                 diadem_name=self.name,
+                name="search_tasks",
+                description="Search tasks by keyword in title or notes.",
+                input_schema={"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+                default_tier=self.get_tool_default_tier("search_tasks"),
+            ),
+            ToolSpec(
+                diadem_name=self.name,
                 name="complete_task",
-                description="Mark a task as completed by ID.",
+                description="Mark a task as completed by ID (automatically spawns next occurrence if recurring).",
                 input_schema={"type": "object", "properties": {"task_id": {"type": "string"}}, "required": ["task_id"]},
                 default_tier=self.get_tool_default_tier("complete_task"),
+            ),
+            ToolSpec(
+                diadem_name=self.name,
+                name="add_subtask",
+                description="Append a subtask checklist item to an existing task.",
+                input_schema={
+                    "type": "object",
+                    "properties": {"task_id": {"type": "string"}, "title": {"type": "string"}},
+                    "required": ["task_id", "title"],
+                },
+                default_tier=self.get_tool_default_tier("add_subtask"),
+            ),
+            ToolSpec(
+                diadem_name=self.name,
+                name="toggle_subtask",
+                description="Toggle a subtask's completion state by 0-based index.",
+                input_schema={
+                    "type": "object",
+                    "properties": {"task_id": {"type": "string"}, "subtask_index": {"type": "integer"}},
+                    "required": ["task_id", "subtask_index"],
+                },
+                default_tier=self.get_tool_default_tier("toggle_subtask"),
+            ),
+            ToolSpec(
+                diadem_name=self.name,
+                name="sync_to_google_calendar",
+                description="Create a Google Calendar time-block event from an existing task's title and due date (approval-gated).",
+                input_schema={"type": "object", "properties": {"task_id": {"type": "string"}}, "required": ["task_id"]},
+                default_tier=self.get_tool_default_tier("sync_to_google_calendar"),
             ),
             ToolSpec(
                 diadem_name=self.name,
@@ -307,7 +365,29 @@ class TasksCalendarDiadem(BaseDiadem):
                 stmt = stmt.where(Task.status == status)
             rows = (await ctx.db.execute(stmt.order_by(Task.due_at.asc()))).scalars().all()
             items = [serialize_task(t) for t in rows]
-            return ToolResult(ok=True, data={"tasks": items}, summary=f"Found {len(items)} {status} tasks.")
+            if not items:
+                summary = f"No {status} tasks right now."
+            else:
+                lines = [
+                    f"- **{t.title}** (`{t.priority}`"
+                    + (f" · due {t.due_at.astimezone(_WAT).strftime('%b %d %I:%M %p')}" if t.due_at else "")
+                    + ")"
+                    for t in rows[:12]
+                ]
+                summary = f"### Tasks ({len(items)} {status})\n" + "\n".join(lines)
+            return ToolResult(ok=True, data={"tasks": items}, summary=summary)
+
+        if tool_name == "search_tasks":
+            q = str(args.get("query", "")).strip().lower()
+            if not q:
+                return ToolResult(ok=False, error="`query` is required.")
+            rows = (await ctx.db.execute(select(Task).order_by(Task.due_at.asc()))).scalars().all()
+            matched = [t for t in rows if q in t.title.lower() or q in (t.notes or "").lower()]
+            items = [serialize_task(t) for t in matched]
+            if not items:
+                return ToolResult(ok=True, data={"tasks": []}, summary=f"No tasks found matching **{q}**.")
+            lines = [f"- **{t.title}** (`{t.status}` · `{t.priority}`)" for t in matched[:10]]
+            return ToolResult(ok=True, data={"tasks": items}, summary=f"### Matching Tasks ({len(items)})\n" + "\n".join(lines))
 
         if tool_name == "complete_task":
             task_id = str(args.get("task_id", ""))
@@ -315,8 +395,83 @@ class TasksCalendarDiadem(BaseDiadem):
             if task is None:
                 return ToolResult(ok=False, error=f"Task {task_id!r} not found.")
             task.status = "done"
+            next_due = _next_recurrence_dt(task.due_at, task.recurrence_rrule)
+            spawned_id = None
+            if next_due is not None:
+                next_task = Task(
+                    title=task.title,
+                    notes=task.notes,
+                    due_at=next_due,
+                    priority=task.priority,
+                    recurrence_rrule=task.recurrence_rrule,
+                    reminder_offsets_min=list(task.reminder_offsets_min or [60]),
+                    subtasks=[{"title": s.get("title", ""), "done": False} for s in (task.subtasks or []) if isinstance(s, dict)],
+                    source_channel=task.source_channel,
+                )
+                ctx.db.add(next_task)
+                await ctx.db.flush()
+                spawned_id = next_task.id
             await ctx.db.commit()
-            return ToolResult(ok=True, data=serialize_task(task), summary=f"Marked '{task.title}' as done.")
+            data = serialize_task(task)
+            if spawned_id:
+                data["next_occurrence_id"] = spawned_id
+                return ToolResult(
+                    ok=True,
+                    data=data,
+                    summary=f"Marked **{task.title}** as done and scheduled the next recurring instance for {next_due.strftime('%b %d')}.",
+                )
+            return ToolResult(ok=True, data=data, summary=f"Marked **{task.title}** as done.")
+
+        if tool_name == "add_subtask":
+            task_id = str(args.get("task_id", ""))
+            st_title = str(args.get("title", "")).strip()
+            if not task_id or not st_title:
+                return ToolResult(ok=False, error="`task_id` and `title` are required.")
+            task = (await ctx.db.execute(select(Task).where(Task.id == task_id))).scalar_one_or_none()
+            if task is None:
+                return ToolResult(ok=False, error=f"Task {task_id!r} not found.")
+            subs = list(task.subtasks or [])
+            subs.append({"title": st_title, "done": False})
+            task.subtasks = subs
+            await ctx.db.commit()
+            await ctx.db.refresh(task)
+            return ToolResult(ok=True, data=serialize_task(task), summary=f"Added subtask **{st_title}** to **{task.title}**.")
+
+        if tool_name == "toggle_subtask":
+            task_id = str(args.get("task_id", ""))
+            idx = int(args.get("subtask_index", -1))
+            task = (await ctx.db.execute(select(Task).where(Task.id == task_id))).scalar_one_or_none()
+            if task is None:
+                return ToolResult(ok=False, error=f"Task {task_id!r} not found.")
+            subs = list(task.subtasks or [])
+            if idx < 0 or idx >= len(subs):
+                return ToolResult(ok=False, error=f"Subtask index {idx} out of range.")
+            subs[idx] = {**subs[idx], "done": not bool(subs[idx].get("done", False))}
+            task.subtasks = subs
+            await ctx.db.commit()
+            await ctx.db.refresh(task)
+            state_lbl = "done" if subs[idx]["done"] else "pending"
+            return ToolResult(ok=True, data=serialize_task(task), summary=f"Marked subtask **{subs[idx]['title']}** as {state_lbl}.")
+
+        if tool_name == "sync_to_google_calendar":
+            task_id = str(args.get("task_id", ""))
+            task = (await ctx.db.execute(select(Task).where(Task.id == task_id))).scalar_one_or_none()
+            if task is None:
+                return ToolResult(ok=False, error=f"Task {task_id!r} not found.")
+            if task.due_at is None:
+                return ToolResult(ok=False, error=f"Task '{task.title}' has no due date to sync to Google Calendar.")
+            from app.diadems.builtin.google_calendar.plugin import GoogleCalendarDiadem
+
+            gcal = GoogleCalendarDiadem()
+            res = await gcal.execute_tool(
+                "create_event",
+                {"summary": f"[Task] {task.title}", "start_iso": task.due_at.isoformat(), "description": task.notes or ""},
+                ctx,
+            )
+            if res.ok and isinstance(res.data, dict) and res.data.get("id"):
+                task.gcal_event_id = str(res.data["id"])
+                await ctx.db.commit()
+            return res
 
         if tool_name == "delete_task":
             task_id = str(args.get("task_id", ""))

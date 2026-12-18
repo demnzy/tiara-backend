@@ -124,6 +124,7 @@ class Task(Base):
     priority: Mapped[str] = mapped_column(String(16), default="medium")  # low | medium | high
     recurrence_rrule: Mapped[str | None] = mapped_column(String(200), nullable=True)
     reminder_offsets_min: Mapped[list] = mapped_column(JSON, default=lambda: [60])
+    reminded_offsets: Mapped[list] = mapped_column(JSON, default=list)
     subtasks: Mapped[list] = mapped_column(JSON, default=list)
     gcal_event_id: Mapped[str | None] = mapped_column(String(160), nullable=True)
     status: Mapped[str] = mapped_column(String(24), default="pending", index=True)  # pending | done | cancelled
@@ -182,6 +183,7 @@ class SignalWatch(Base):
     name: Mapped[str] = mapped_column(String(180))
     target: Mapped[str] = mapped_column(Text)
     mode: Mapped[str] = mapped_column(String(16), default="url")  # url | search
+    watch_for: Mapped[str] = mapped_column(Text, default="")
     last_hash: Mapped[str] = mapped_column(String(64), default="")
     last_snapshot: Mapped[str] = mapped_column(Text, default="")
     last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

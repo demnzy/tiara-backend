@@ -63,6 +63,42 @@ _UI_WORKSPACES: dict[str, str] = {
     "notetaker": "Notetaker & Vault",
 }
 
+
+def _format_approval_draft(tool_name: str, args: dict[str, Any]) -> str:
+    """Build a crisp, human-readable approval card draft for any write tool (never raw JSON)."""
+    if tool_name == "send_email":
+        to = str(args.get("to") or "[MISSING EMAIL — tap Edit before approving]").strip()
+        subj = str(args.get("subject") or "(No subject)").strip()
+        body = str(args.get("body") or "").strip()
+        return f"To: {to}\nSubject: {subj}\n\n{body}"
+    if tool_name == "reply_to_email":
+        eid = str(args.get("email_id") or "").strip()
+        body = str(args.get("body") or "").strip()
+        return f"Reply to Email #{eid}\n\n{body}"
+    if tool_name in ("create_event", "update_event"):
+        lines = [f"Event: {args.get('summary') or args.get('event_id') or 'Untitled'}"]
+        if args.get("start_iso"):
+            lines.append(f"Start: {args['start_iso']}")
+        if args.get("end_iso"):
+            lines.append(f"End: {args['end_iso']}")
+        if args.get("location"):
+            lines.append(f"Location: {args['location']}")
+        if args.get("attendees"):
+            att = args["attendees"]
+            lines.append(f"Attendees: {', '.join(att) if isinstance(att, list) else att}")
+        if args.get("conflict_warning"):
+            lines.append(f"Conflict warning: {args['conflict_warning']}")
+        return "\n".join(lines)
+    if tool_name == "delete_event":
+        return f"Cancel Google Calendar event: {args.get('event_id', '(unknown)')}"
+    if tool_name == "delete_note":
+        return f"Delete Vault note: {args.get('note_id', '(unknown)')}"
+    if tool_name == "delete_task":
+        return f"Delete task: {args.get('task_id', '(unknown)')}"
+    if tool_name == "send_personal_reply":
+        return f"WhatsApp reply to {args.get('chat_id', '')}:\n\n{args.get('text', '')}"
+    return str(args.get("body") or args.get("text") or json.dumps(args, ensure_ascii=False))
+
 TOOL_ROUTER_SYSTEM_PROMPT = (
     "[MODE: tool_router]\n"
     "You are Tiara's programmatic Orchestrator, Live Memory Learner, and 3-Tier Autonomy Policy Engine.\n"
@@ -358,7 +394,12 @@ class TiaraOrchestrator:
             await db.commit()
             return res
 
-        if slash_diadem == "sourcing" and slash_body:
+        if (
+            slash_diadem == "sourcing"
+            and slash_body
+            and not re.search(r"https?://", slash_body)
+            and not re.search(r"\b(save|report|brief|vault|note)\b", slash_body, re.IGNORECASE)
+        ):
             res = await self._execute_live_web_search(db=db, query=slash_body, ctx=ctx)
             db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=res["reply"]))
             await db.commit()
@@ -385,6 +426,7 @@ class TiaraOrchestrator:
                 user_prompt=slash_body or f"Help me with {slash_diadem}.",
                 mem_block=mem_block,
                 ctx=ctx,
+                history=history,
             )
             if scoped_res is not None:
                 db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=scoped_res["reply"]))
@@ -687,7 +729,7 @@ class TiaraOrchestrator:
         executed_lines: list[str] = []
         queued_lines: list[str] = []
         approval_cards: list[dict[str, Any]] = []
-        first_ui_card: dict[str, Any] | None = None
+        ui_cards: list[dict[str, Any]] = []
 
         for act in actions[:6]:
             if not isinstance(act, dict):
@@ -716,22 +758,28 @@ class TiaraOrchestrator:
             if d_name not in self.registry.diadems:
                 continue
 
+            # Resolve contact name -> saved email address for `email.send_email` when no `@` is given
+            if full_tool == "email.send_email":
+                raw_to = str(a_args.get("to") or "").strip()
+                if raw_to and "@" not in raw_to:
+                    c_rows = (await db.execute(select(Contact).where(Contact.email.is_not(None)))).scalars().all()
+                    match = next((c for c in c_rows if raw_to.lower() in (c.name or "").lower()), None)
+                    if match and match.email:
+                        a_args["to"] = match.email
+                    else:
+                        a_args["to"] = f"{raw_to} [MISSING EMAIL — tap Edit before approving]"
+
             outcome = await self.registry.execute_with_policy(
                 full_tool_name=full_tool,
                 args=a_args,
                 ctx=ctx,
-                draft_text=str(a_args.get("body") or a_args.get("text") or ""),
+                draft_text=_format_approval_draft(t_name, a_args),
                 context_messages=[{"role": "user", "content": ramble}],
                 is_owner_initiated=True,
             )
 
             if outcome.get("status") == "queued_for_approval":
-                if t_name == "create_event":
-                    pretty = f"Event: {a_args.get('summary', 'Untitled')}\nStart: {a_args.get('start_iso', 'TBD')}"
-                elif t_name == "send_email":
-                    pretty = f"To: {a_args.get('to', '')}\nSubject: {a_args.get('subject', '')}\n\n{a_args.get('body', '')}"
-                else:
-                    pretty = str(a_args.get("body") or a_args.get("text") or json.dumps(a_args))
+                pretty = _format_approval_draft(t_name, a_args)
                 card = {
                     "id": outcome.get("approval_id", ""),
                     "short_code": outcome.get("short_code", ""),
@@ -751,14 +799,16 @@ class TiaraOrchestrator:
                 else:
                     summary = str(res_obj.get("summary") or f"Ran {t_name}")
                     executed_lines.append(f"- **{summary}**")
-                    if first_ui_card is None and isinstance(res_obj.get("data"), dict):
-                        first_ui_card = {
-                            "diadem": d_name,
-                            "tool": t_name,
-                            "title": _UI_WORKSPACES.get(d_name) or d_name.replace("_", " ").title(),
-                            "workspace_id": d_name if d_name in _UI_WORKSPACES else None,
-                            "entity": res_obj["data"],
-                        }
+                    if isinstance(res_obj.get("data"), dict):
+                        ui_cards.append(
+                            {
+                                "diadem": d_name,
+                                "tool": t_name,
+                                "title": _UI_WORKSPACES.get(d_name) or d_name.replace("_", " ").title(),
+                                "workspace_id": d_name if d_name in _UI_WORKSPACES else None,
+                                "entity": res_obj["data"],
+                            }
+                        )
 
         total = len(executed_lines) + len(queued_lines)
         sections = [f"**Brain Dump · {total} action{'s' if total != 1 else ''} unpacked**"]
@@ -773,7 +823,8 @@ class TiaraOrchestrator:
             "learned_fact_key": None,
             "tool_result": {"status": "executed", "count": total},
             "diadem_action": None,
-            "ui_card": first_ui_card,
+            "ui_card": ui_cards[0] if ui_cards else None,
+            "ui_cards": ui_cards,
             "approval_card": approval_cards[0] if approval_cards else None,
             "approval_cards": approval_cards,
         }
@@ -785,6 +836,7 @@ class TiaraOrchestrator:
         user_prompt: str,
         mem_block: str,
         ctx: DiademContext,
+        history: list[dict[str, str]] | None = None,
     ) -> dict[str, Any] | None:
         """Single-pass JSON-mode Diadem execution so `tiara-agent` understands the prompt
         and synthesizes rich tool arguments (e.g. from [CORE_DOSSIER]) without relying on
@@ -804,10 +856,18 @@ class TiaraOrchestrator:
                 "ui_card": None,
                 "approval_card": None,
             }
-        # Narrow ambiguous email tools deterministically so smaller models never confuse send_email vs list_unread
+        # Narrow ambiguous email tools deterministically while preserving search/read/reply/summarize
         if scoped_diadem == "email":
             if _EMAIL_ADDR_RE.search(user_prompt):
                 raw_tools = [t for t in raw_tools if t.name == "send_email"] or raw_tools
+            elif re.search(r"\b(reply\s+to)\b", user_prompt, re.IGNORECASE):
+                raw_tools = [t for t in raw_tools if t.name == "reply_to_email"] or raw_tools
+            elif re.search(r"\b(summarize|triage|digest)\b", user_prompt, re.IGNORECASE):
+                raw_tools = [t for t in raw_tools if t.name == "summarize_inbox"] or raw_tools
+            elif re.search(r"\b(search|find)\b", user_prompt, re.IGNORECASE):
+                raw_tools = [t for t in raw_tools if t.name == "search_emails"] or raw_tools
+            elif re.search(r"\b(read\s+email|open\s+email)\b", user_prompt, re.IGNORECASE):
+                raw_tools = [t for t in raw_tools if t.name == "read_email"] or raw_tools
             elif re.search(r"\b(unread|inbox|check|list|new\s+emails?)\b", user_prompt, re.IGNORECASE):
                 raw_tools = [t for t in raw_tools if t.name == "list_unread"] or raw_tools
 
@@ -838,27 +898,30 @@ class TiaraOrchestrator:
             + (mem_block or "")
         )
 
+        chat_msgs: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
+        if history:
+            chat_msgs.extend(history[-4:])
+        chat_msgs.append({"role": "user", "content": user_prompt})
+
         try:
             raw = await self.llm.chat(
-                messages=[
-                    {"role": "system", "content": sys_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
+                messages=chat_msgs,
                 role="agent",
                 temperature=0.20,
-                max_tokens=360,
+                max_tokens=420,
                 json_mode=True,
             )
             # Guard against Qwen2.5 CJK drift on short prompts
             if _CJK_RE.search(raw) and not _CJK_RE.search(user_prompt):
+                retry_msgs = [{"role": "system", "content": sys_prompt + "\nSTRICT RULE: Output ENGLISH ONLY. ZERO Chinese characters."}]
+                if history:
+                    retry_msgs.extend(history[-4:])
+                retry_msgs.append({"role": "user", "content": user_prompt})
                 raw = await self.llm.chat(
-                    messages=[
-                        {"role": "system", "content": sys_prompt + "\nSTRICT RULE: Output ENGLISH ONLY. ZERO Chinese characters."},
-                        {"role": "user", "content": user_prompt},
-                    ],
+                    messages=retry_msgs,
                     role="agent",
                     temperature=0.10,
-                    max_tokens=360,
+                    max_tokens=420,
                     json_mode=True,
                 )
             parsed = json.loads(raw)
@@ -895,7 +958,7 @@ class TiaraOrchestrator:
             full_tool_name=full_tool,
             args=args,
             ctx=ctx,
-            draft_text=str(args.get("body") or args.get("text") or ""),
+            draft_text=_format_approval_draft(tool_name, args),
             context_messages=[{"role": "user", "content": user_prompt}],
             is_owner_initiated=True,
         )
@@ -914,12 +977,7 @@ class TiaraOrchestrator:
 
         approval_card = None
         if outcome.get("status") == "queued_for_approval":
-            if tool_name == "create_event":
-                pretty_draft = f"Event: {args.get('summary', 'Untitled')}\nStart: {args.get('start_iso', 'TBD')}"
-                if args.get("location"):
-                    pretty_draft += f"\nLocation: {args['location']}"
-            else:
-                pretty_draft = str(args.get("body") or args.get("text") or json.dumps(args))
+            pretty_draft = _format_approval_draft(tool_name, args)
             approval_card = {
                 "id": outcome.get("approval_id", ""),
                 "short_code": outcome.get("short_code", ""),
@@ -1005,14 +1063,19 @@ class TiaraOrchestrator:
             res = await self._execute_brain_dump(db=db, ramble=user_prompt, ctx=ctx)
             for ap in res.get("approval_cards") or []:
                 yield f"data: {json.dumps({'type': 'approval_card', 'approval': ap}, ensure_ascii=False)}\n\n"
-            if res.get("ui_card"):
-                yield f"data: {json.dumps({'type': 'tool_result', 'ui_card': res['ui_card']}, ensure_ascii=False)}\n\n"
+            for card in res.get("ui_cards") or ([res["ui_card"]] if res.get("ui_card") else []):
+                yield f"data: {json.dumps({'type': 'tool_result', 'ui_card': card}, ensure_ascii=False)}\n\n"
             db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=res["reply"]))
             await db.commit()
             yield f"data: {json.dumps({'type': 'done', **res}, ensure_ascii=False)}\n\n"
             return
 
-        if scoped_diadem == "sourcing" and user_prompt:
+        if (
+            scoped_diadem == "sourcing"
+            and user_prompt
+            and not re.search(r"https?://", user_prompt)
+            and not re.search(r"\b(save|report|brief|vault|note)\b", user_prompt, re.IGNORECASE)
+        ):
             yield f"data: {json.dumps({'type': 'tool_start', 'diadem': 'sourcing', 'tool': 'web_search'}, ensure_ascii=False)}\n\n"
             res = await self._execute_live_web_search(db=db, query=user_prompt, ctx=ctx)
             db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=res["reply"]))
@@ -1040,7 +1103,12 @@ class TiaraOrchestrator:
             yield f"data: {json.dumps({'type': 'done', **res}, ensure_ascii=False)}\n\n"
             return
 
-        if scoped_diadem == "notetaker" and ":" in user_prompt:
+        if (
+            scoped_diadem == "notetaker"
+            and ":" in user_prompt
+            and not re.search(r"https?://|\b\d{1,2}:\d{2}\b", user_prompt)
+            and not re.match(r"(?i)^(search|find|list|show|update|edit|append|delete|summarize|ingest)\b", user_prompt)
+        ):
             parts = user_prompt.split(":", 1)
             n_title = parts[0].strip()
             n_body = parts[1].strip()
@@ -1072,7 +1140,11 @@ class TiaraOrchestrator:
                 yield f"data: {json.dumps({'type': 'done', 'reply': reply, 'learned_fact_key': None, 'diadem_action': diadem_action, 'ui_card': ui_card}, ensure_ascii=False)}\n\n"
                 return
 
-        if scoped_diadem == "tasks_calendar" and user_prompt:
+        if (
+            scoped_diadem == "tasks_calendar"
+            and user_prompt
+            and not re.search(r"\b(subtasks?|break\s+down|search|find|sync|google\s+calendar|recurring|every\s+(?:day|week|month))\b", user_prompt, re.IGNORECASE)
+        ):
             outcome, reply = await self._handle_task_workspace_command(db, user_prompt, ctx)
             entity = (outcome.get("result") or {}).get("data") if isinstance(outcome.get("result"), dict) else {}
             ui_card = (
@@ -1115,6 +1187,7 @@ class TiaraOrchestrator:
                 user_prompt=user_prompt,
                 mem_block=combined_mem,
                 ctx=ctx,
+                history=history,
             )
             if scoped_res is not None:
                 if scoped_res.get("approval_card"):

@@ -59,15 +59,58 @@ class WAHAWhatsAppDiadem(BaseDiadem):
             ToolSpec(
                 diadem_name=self.name,
                 name="summarize_inbox",
-                description="Read-only intelligence digest of recent inbound personal WhatsApp messages (urgent, action-needed, social/group TL;DR) without ever sending any reply.",
+                description="Read-only intelligence digest of recent inbound personal WhatsApp messages (urgent, casual/group) without ever sending any reply.",
                 input_schema={
                     "type": "object",
                     "properties": {
                         "hours": {"type": "integer", "description": "Lookback window in hours (default 24)."},
                         "limit": {"type": "integer", "description": "Max messages to inspect (default 50)."},
+                        "unread_only": {"type": "boolean", "description": "Set true to focus only on unread chats."},
                     },
                 },
                 default_tier=self.get_tool_default_tier("summarize_inbox"),
+            ),
+            ToolSpec(
+                diadem_name=self.name,
+                name="read_chat_history",
+                description="Read-only: fetch the last N messages from a specific WhatsApp contact or group chat by name.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "contact_or_group": {"type": "string", "description": "Name of the contact or group chat"},
+                        "limit": {"type": "integer", "description": "Number of recent messages (default 15)"},
+                    },
+                    "required": ["contact_or_group"],
+                },
+                default_tier=self.get_tool_default_tier("read_chat_history"),
+            ),
+            ToolSpec(
+                diadem_name=self.name,
+                name="search_messages",
+                description="Read-only: search logged personal WhatsApp messages by keyword or sender.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Keyword or sender name to search"},
+                        "limit": {"type": "integer"},
+                    },
+                    "required": ["query"],
+                },
+                default_tier=self.get_tool_default_tier("search_messages"),
+            ),
+            ToolSpec(
+                diadem_name=self.name,
+                name="draft_reply_suggestion",
+                description="Read-only: read recent messages from a contact and draft a natural reply in Tobi's voice for copy/paste (NEVER sends automatically).",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "contact_or_group": {"type": "string", "description": "Contact or group name"},
+                        "instruction": {"type": "string", "description": "Optional guidance on what to say"},
+                    },
+                    "required": ["contact_or_group"],
+                },
+                default_tier=self.get_tool_default_tier("draft_reply_suggestion"),
             ),
         ]
 
@@ -293,6 +336,118 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                 ok=True,
                 data={"count": len(rows), "hours": hours, "digest": digest},
                 summary=digest,
+            )
+
+        if tool_name == "read_chat_history":
+            target = str(args.get("contact_or_group") or "").strip()
+            limit = max(3, min(30, int(args.get("limit", 15))))
+            if not target:
+                return ToolResult(ok=False, error="`contact_or_group` is required.")
+            if not ctx.settings.waha_tiara_url:
+                return ToolResult(ok=False, error="WAHA server URL is not configured.")
+            base_url, api_key, session = self._resolve_endpoint("tiara", ctx.settings)
+            headers = {"X-Api-Key": api_key} if api_key else {}
+            try:
+                async with httpx.AsyncClient(timeout=15.0) as client:
+                    ov = await client.get(f"{base_url}/api/{session}/chats/overview", params={"limit": 40}, headers=headers)
+                    ov.raise_for_status()
+                    chats = ov.json() if isinstance(ov.json(), list) else []
+                    t_low = target.lower()
+                    matched = next(
+                        (
+                            c
+                            for c in chats
+                            if t_low in str(c.get("name") or "").lower() or t_low in str(c.get("id") or "").lower()
+                        ),
+                        None,
+                    )
+                    if matched is None:
+                        return ToolResult(ok=True, data={"messages": []}, summary=f"No WhatsApp chat found matching **{target}**.")
+                    chat_id = str(matched.get("id") or "")
+                    chat_name = str(matched.get("name") or chat_id)
+                    m_resp = await client.get(
+                        f"{base_url}/api/{session}/chats/{chat_id}/messages",
+                        params={"limit": limit},
+                        headers=headers,
+                    )
+                    m_resp.raise_for_status()
+                    raw_msgs = m_resp.json() if isinstance(m_resp.json(), list) else []
+            except Exception as exc:
+                return ToolResult(ok=False, error=f"Failed to read WhatsApp chat '{target}': {exc}")
+
+            formatted: list[dict[str, Any]] = []
+            lines: list[str] = []
+            for m in reversed(raw_msgs):
+                body = str(m.get("body") or "").strip()
+                if not body:
+                    continue
+                who = "You" if m.get("fromMe") else str((m.get("_data") or {}).get("notifyName") or chat_name)
+                clean = " ".join(body.split())[:240]
+                formatted.append({"sender": who, "body": clean, "fromMe": bool(m.get("fromMe"))})
+                lines.append(f'- **{who}**: "{clean}"')
+            if not lines:
+                return ToolResult(ok=True, data={"chat": chat_name, "messages": []}, summary=f"No recent text messages found in **{chat_name}**.")
+            return ToolResult(
+                ok=True,
+                data={"chat": chat_name, "chat_id": chat_id, "messages": formatted},
+                summary=f"### Recent WhatsApp Thread: {chat_name} ({len(lines)})\n" + "\n".join(lines[-limit:]),
+            )
+
+        if tool_name == "search_messages":
+            query = str(args.get("query") or "").strip().lower()
+            limit = max(3, min(30, int(args.get("limit", 15))))
+            if not query:
+                return ToolResult(ok=False, error="`query` is required.")
+            rows = (
+                await ctx.db.execute(
+                    select(MessageLog)
+                    .where(MessageLog.channel == "waha_personal", MessageLog.direction == "inbound")
+                    .order_by(MessageLog.created_at.desc())
+                    .limit(200)
+                )
+            ).scalars().all()
+            hits = [
+                m
+                for m in rows
+                if (query in (m.content or "").lower() or query in (m.sender or "").lower())
+                and not (m.sender or "").endswith(("@broadcast", "@newsletter"))
+            ][:limit]
+            if not hits:
+                return ToolResult(ok=True, data={"matches": []}, summary=f"No logged WhatsApp messages matched **{query}**.")
+            lines = [f'- **{m.sender}**: "{" ".join((m.content or "").split())[:180]}"' for m in hits]
+            return ToolResult(
+                ok=True,
+                data={"matches": [{"sender": m.sender, "content": m.content} for m in hits]},
+                summary=f"### WhatsApp Messages matching `{query}` ({len(hits)})\n" + "\n".join(lines),
+            )
+
+        if tool_name == "draft_reply_suggestion":
+            target = str(args.get("contact_or_group") or "").strip()
+            instruction = str(args.get("instruction") or "").strip()
+            if not target:
+                return ToolResult(ok=False, error="`contact_or_group` is required.")
+            hist = await self.execute_tool("read_chat_history", {"contact_or_group": target, "limit": 8}, ctx)
+            thread_ctx = hist.summary if hist.ok else f"(No recent thread history found for {target})"
+            sys_p = (
+                f"[MODE: proxy] [PLATFORM: whatsapp] [CONTACT: {target}]\n"
+                f"Draft a single natural, concise WhatsApp reply as {ctx.settings.owner_name} in his authentic casual voice. "
+                "Output ONLY the reply text (no quotes, no explanation, no AI disclaimers)."
+            )
+            user_p = f"Recent thread:\n{thread_ctx}\n\nGuidance: {instruction or 'Reply naturally and helpfully.'}"
+            try:
+                draft = await ctx.llm.chat(
+                    messages=[{"role": "system", "content": sys_p}, {"role": "user", "content": user_p}],
+                    role="voice",
+                    temperature=0.45,
+                    max_tokens=160,
+                )
+            except Exception as exc:
+                return ToolResult(ok=False, error=f"Failed to draft reply suggestion: {exc}")
+            clean_draft = draft.strip().strip('"')
+            return ToolResult(
+                ok=True,
+                data={"contact": target, "suggested_reply": clean_draft, "read_only": True},
+                summary=f"**Suggested WhatsApp Reply to {target}** *(Read-Only — not sent)*:\n\n> {clean_draft}",
             )
 
         if tool_name == "get_session_status":

@@ -13,3 +13,9 @@ tools:
     default_tier: auto_act
   summarize_inbox:
     default_tier: auto_act
+  read_chat_history:
+    default_tier: auto_act
+  search_messages:
+    default_tier: auto_act
+  draft_reply_suggestion:
+    default_tier: auto_act

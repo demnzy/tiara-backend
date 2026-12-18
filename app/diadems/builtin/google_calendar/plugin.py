@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import json
 from typing import Any
+import uuid
 
 import httpx
 from sqlalchemy import select
@@ -17,6 +18,24 @@ GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_CALENDAR_API = "https://www.googleapis.com/calendar/v3"
 GOOGLE_CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar"
+_WAT = timezone(timedelta(hours=1))  # Africa/Lagos (UTC+1)
+
+
+def _fmt_local_dt(raw: str) -> str:
+    """Format an ISO datetime or date string into crisp local WAT time (e.g. 'Fri Dec 18 · 2:00 PM')."""
+    if not raw:
+        return ""
+    if len(raw) == 10 and raw[4] == "-":
+        try:
+            d = datetime.strptime(raw, "%Y-%m-%d")
+            return d.strftime("%a %b %d (All day)")
+        except ValueError:
+            return raw
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(_WAT)
+        return dt.strftime("%a %b %d · %I:%M %p").replace(" 0", " ")
+    except ValueError:
+        return raw
 
 
 def parse_google_client_secret(raw_json: str) -> tuple[str, str]:
@@ -75,12 +94,13 @@ class GoogleCalendarDiadem(BaseDiadem):
             ToolSpec(
                 diadem_name=self.name,
                 name="list_events",
-                description="List upcoming events from Tobi's Google Calendar for today or the next N days.",
+                description="List upcoming events from Tobi's Google Calendar, optionally filtered by keyword or days ahead.",
                 input_schema={
                     "type": "object",
                     "properties": {
                         "days_ahead": {"type": "integer", "description": "Number of days ahead to fetch (default 7)."},
                         "max_results": {"type": "integer", "description": "Maximum events to return (default 10)."},
+                        "query": {"type": "string", "description": "Optional keyword filter (e.g. 'dentist' or 'TEDx')."},
                     },
                 },
                 default_tier=self.get_tool_default_tier("list_events"),
@@ -88,19 +108,17 @@ class GoogleCalendarDiadem(BaseDiadem):
             ToolSpec(
                 diadem_name=self.name,
                 name="check_availability",
-                description="Check busy/free time windows on Tobi's Google Calendar for a date or next N days.",
+                description="Check busy/free time windows on Tobi's Google Calendar for the next N days.",
                 input_schema={
                     "type": "object",
-                    "properties": {
-                        "days_ahead": {"type": "integer", "description": "Days ahead to check (default 2)."},
-                    },
+                    "properties": {"days_ahead": {"type": "integer", "description": "Days ahead to check (default 2)."}},
                 },
                 default_tier=self.get_tool_default_tier("check_availability"),
             ),
             ToolSpec(
                 diadem_name=self.name,
                 name="create_event",
-                description="Create a new event on Tobi's Google Calendar.",
+                description="Create a new event on Tobi's Google Calendar with optional attendees, location, and Google Meet link.",
                 input_schema={
                     "type": "object",
                     "properties": {
@@ -109,10 +127,37 @@ class GoogleCalendarDiadem(BaseDiadem):
                         "end_iso": {"type": "string", "description": "ISO-8601 end datetime (defaults to +1h if omitted)"},
                         "description": {"type": "string"},
                         "location": {"type": "string"},
+                        "attendees": {"type": "array", "items": {"type": "string"}, "description": "List of attendee email addresses"},
+                        "add_meet_link": {"type": "boolean", "description": "Set true to attach a Google Meet video link"},
                     },
                     "required": ["summary", "start_iso"],
                 },
                 default_tier=self.get_tool_default_tier("create_event"),
+            ),
+            ToolSpec(
+                diadem_name=self.name,
+                name="update_event",
+                description="Reschedule or edit an existing Google Calendar event by event_id (approval-gated).",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "event_id": {"type": "string"},
+                        "summary": {"type": "string"},
+                        "start_iso": {"type": "string"},
+                        "end_iso": {"type": "string"},
+                        "location": {"type": "string"},
+                        "description": {"type": "string"},
+                    },
+                    "required": ["event_id"],
+                },
+                default_tier=self.get_tool_default_tier("update_event"),
+            ),
+            ToolSpec(
+                diadem_name=self.name,
+                name="delete_event",
+                description="Cancel/delete an existing Google Calendar event by event_id (approval-gated).",
+                input_schema={"type": "object", "properties": {"event_id": {"type": "string"}}, "required": ["event_id"]},
+                default_tier=self.get_tool_default_tier("delete_event"),
             ),
         ]
 
@@ -135,22 +180,20 @@ class GoogleCalendarDiadem(BaseDiadem):
         now = datetime.now(timezone.utc)
 
         if tool_name == "list_events":
-            days_ahead = max(1, min(30, int(args.get("days_ahead", 7))))
+            days_ahead = max(1, min(60, int(args.get("days_ahead", 7))))
             max_results = max(1, min(25, int(args.get("max_results", 10))))
-            params = {
+            params: dict[str, str] = {
                 "timeMin": now.isoformat(),
                 "timeMax": (now + timedelta(days=days_ahead)).isoformat(),
                 "singleEvents": "true",
                 "orderBy": "startTime",
                 "maxResults": str(max_results),
             }
+            if args.get("query"):
+                params["q"] = str(args["query"]).strip()
             try:
                 async with httpx.AsyncClient(timeout=15.0) as client:
-                    resp = await client.get(
-                        f"{GOOGLE_CALENDAR_API}/calendars/{cal_id}/events",
-                        headers=headers,
-                        params=params,
-                    )
+                    resp = await client.get(f"{GOOGLE_CALENDAR_API}/calendars/{cal_id}/events", headers=headers, params=params)
                     resp.raise_for_status()
                     items = resp.json().get("items", [])
             except Exception as exc:
@@ -161,6 +204,7 @@ class GoogleCalendarDiadem(BaseDiadem):
                     "id": e.get("id", ""),
                     "summary": e.get("summary", "(No title)"),
                     "start": (e.get("start") or {}).get("dateTime") or (e.get("start") or {}).get("date", ""),
+                    "start_display": _fmt_local_dt((e.get("start") or {}).get("dateTime") or (e.get("start") or {}).get("date", "")),
                     "end": (e.get("end") or {}).get("dateTime") or (e.get("end") or {}).get("date", ""),
                     "location": e.get("location", ""),
                     "htmlLink": e.get("htmlLink", ""),
@@ -170,8 +214,13 @@ class GoogleCalendarDiadem(BaseDiadem):
             if not events:
                 summary = f"Your Google Calendar is clear for the next {days_ahead} day(s)."
             else:
-                lines = [f"- **{ev['summary']}** ({ev['start']})" for ev in events[:8]]
-                summary = f"Upcoming Google Calendar events ({len(events)}):\n" + "\n".join(lines)
+                lines = [
+                    f"- **{ev['summary']}** — {ev['start_display']}"
+                    + (f" ({ev['location']})" if ev["location"] else "")
+                    + f"  `id:{ev['id'][:10]}`"
+                    for ev in events[:10]
+                ]
+                summary = f"### Upcoming Google Calendar Events ({len(events)})\n" + "\n".join(lines)
             return ToolResult(ok=True, data={"events": events}, summary=summary)
 
         if tool_name == "check_availability":
@@ -193,12 +242,11 @@ class GoogleCalendarDiadem(BaseDiadem):
             except Exception as exc:
                 return ToolResult(ok=False, error=f"FreeBusy check failed: {exc}")
 
-            summary = (
-                f"You are completely free over the next {days_ahead} day(s)."
-                if not busy
-                else f"You have {len(busy)} busy block(s) over the next {days_ahead} day(s): "
-                + ", ".join(f"{b.get('start')} -> {b.get('end')}" for b in busy[:5])
-            )
+            if not busy:
+                summary = f"You are completely free over the next {days_ahead} day(s)."
+            else:
+                lines = [f"- {_fmt_local_dt(b.get('start', ''))} -> {_fmt_local_dt(b.get('end', ''))}" for b in busy[:8]]
+                summary = f"### Busy Blocks (Next {days_ahead} Day(s))\n" + "\n".join(lines)
             return ToolResult(ok=True, data={"busy": busy}, summary=summary)
 
         if tool_name == "create_event":
@@ -210,7 +258,7 @@ class GoogleCalendarDiadem(BaseDiadem):
             try:
                 start_dt = datetime.fromisoformat(start_iso.replace("Z", "+00:00"))
                 if start_dt.tzinfo is None:
-                    start_dt = start_dt.replace(tzinfo=timezone(timedelta(hours=1)))  # Africa/Lagos UTC+1
+                    start_dt = start_dt.replace(tzinfo=_WAT)
                 end_dt = (
                     datetime.fromisoformat(end_iso.replace("Z", "+00:00"))
                     if end_iso
@@ -221,6 +269,24 @@ class GoogleCalendarDiadem(BaseDiadem):
             except ValueError as exc:
                 return ToolResult(ok=False, error=f"Invalid start_iso/end_iso format: {exc}")
 
+            # Automatic conflict check so Tiara flags double-bookings
+            conflicts: list[str] = []
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    c_resp = await client.get(
+                        f"{GOOGLE_CALENDAR_API}/calendars/{cal_id}/events",
+                        headers=headers,
+                        params={
+                            "timeMin": start_dt.isoformat(),
+                            "timeMax": end_dt.isoformat(),
+                            "singleEvents": "true",
+                        },
+                    )
+                    if c_resp.status_code == 200:
+                        conflicts = [str(e.get("summary") or "Busy event") for e in c_resp.json().get("items", [])]
+            except Exception:
+                pass
+
             payload: dict[str, Any] = {
                 "summary": title,
                 "start": {"dateTime": start_dt.isoformat(), "timeZone": ctx.settings.timezone},
@@ -230,12 +296,24 @@ class GoogleCalendarDiadem(BaseDiadem):
                 payload["description"] = str(args["description"])
             if args.get("location"):
                 payload["location"] = str(args["location"])
+            if isinstance(args.get("attendees"), list):
+                payload["attendees"] = [{"email": str(a).strip()} for a in args["attendees"] if "@" in str(a)]
+            query_params: dict[str, str] = {}
+            if args.get("add_meet_link"):
+                payload["conferenceData"] = {
+                    "createRequest": {
+                        "requestId": str(uuid.uuid4()),
+                        "conferenceSolutionKey": {"type": "hangoutsMeet"},
+                    }
+                }
+                query_params["conferenceDataVersion"] = "1"
 
             try:
                 async with httpx.AsyncClient(timeout=15.0) as client:
                     resp = await client.post(
                         f"{GOOGLE_CALENDAR_API}/calendars/{cal_id}/events",
                         headers={**headers, "Content-Type": "application/json"},
+                        params=query_params,
                         json=payload,
                     )
                     resp.raise_for_status()
@@ -243,15 +321,75 @@ class GoogleCalendarDiadem(BaseDiadem):
             except Exception as exc:
                 return ToolResult(ok=False, error=f"Failed to create Google Calendar event: {exc}")
 
+            meet_link = str(created.get("hangoutLink") or "")
+            conflict_note = f"\n> Note: overlaps with {', '.join(conflicts[:2])}." if conflicts else ""
+            meet_note = f"\nGoogle Meet: {meet_link}" if meet_link else ""
             return ToolResult(
                 ok=True,
                 data={
                     "id": created.get("id", ""),
                     "summary": created.get("summary", title),
                     "start": start_dt.isoformat(),
+                    "start_display": _fmt_local_dt(start_dt.isoformat()),
+                    "location": payload.get("location", ""),
                     "htmlLink": created.get("htmlLink", ""),
+                    "hangoutLink": meet_link,
+                    "conflicts": conflicts,
                 },
-                summary=f"Created Google Calendar event **{title}** on {start_dt.strftime('%b %d, %I:%M %p')}.",
+                summary=f"Created Google Calendar event **{title}** on {_fmt_local_dt(start_dt.isoformat())}.{meet_note}{conflict_note}",
             )
+
+        if tool_name == "update_event":
+            event_id = str(args.get("event_id") or "").strip()
+            if not event_id:
+                return ToolResult(ok=False, error="`event_id` is required.")
+            patch: dict[str, Any] = {}
+            if args.get("summary"):
+                patch["summary"] = str(args["summary"]).strip()
+            if args.get("location") is not None:
+                patch["location"] = str(args["location"]).strip()
+            if args.get("description") is not None:
+                patch["description"] = str(args["description"]).strip()
+            if args.get("start_iso"):
+                sdt = datetime.fromisoformat(str(args["start_iso"]).replace("Z", "+00:00"))
+                if sdt.tzinfo is None:
+                    sdt = sdt.replace(tzinfo=_WAT)
+                patch["start"] = {"dateTime": sdt.isoformat(), "timeZone": ctx.settings.timezone}
+                edt = (
+                    datetime.fromisoformat(str(args["end_iso"]).replace("Z", "+00:00"))
+                    if args.get("end_iso")
+                    else sdt + timedelta(hours=1)
+                )
+                if edt.tzinfo is None:
+                    edt = edt.replace(tzinfo=sdt.tzinfo)
+                patch["end"] = {"dateTime": edt.isoformat(), "timeZone": ctx.settings.timezone}
+            try:
+                async with httpx.AsyncClient(timeout=15.0) as client:
+                    resp = await client.patch(
+                        f"{GOOGLE_CALENDAR_API}/calendars/{cal_id}/events/{event_id}",
+                        headers={**headers, "Content-Type": "application/json"},
+                        json=patch,
+                    )
+                    resp.raise_for_status()
+                    updated = resp.json()
+            except Exception as exc:
+                return ToolResult(ok=False, error=f"Failed to update event {event_id}: {exc}")
+            return ToolResult(
+                ok=True,
+                data={"id": updated.get("id", event_id), "summary": updated.get("summary", ""), "htmlLink": updated.get("htmlLink", "")},
+                summary=f"Updated Google Calendar event **{updated.get('summary', event_id)}**.",
+            )
+
+        if tool_name == "delete_event":
+            event_id = str(args.get("event_id") or "").strip()
+            if not event_id:
+                return ToolResult(ok=False, error="`event_id` is required.")
+            try:
+                async with httpx.AsyncClient(timeout=15.0) as client:
+                    resp = await client.delete(f"{GOOGLE_CALENDAR_API}/calendars/{cal_id}/events/{event_id}", headers=headers)
+                    resp.raise_for_status()
+            except Exception as exc:
+                return ToolResult(ok=False, error=f"Failed to cancel event {event_id}: {exc}")
+            return ToolResult(ok=True, data={"deleted_id": event_id}, summary=f"Cancelled Google Calendar event `{event_id}`.")
 
         return ToolResult(ok=False, error=f"Unknown tool {tool_name!r}")

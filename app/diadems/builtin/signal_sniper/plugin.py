@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+import difflib
 import hashlib
 import re
 from typing import Any
@@ -44,6 +45,7 @@ class SignalSniperDiadem(BaseDiadem):
                     "properties": {
                         "name": {"type": "string", "description": "Short label for this watch"},
                         "target": {"type": "string", "description": "URL (https://...) or web search query to monitor"},
+                        "watch_for": {"type": "string", "description": "Optional specific keyword/event condition to alert on (e.g. 'applications open')"},
                     },
                     "required": ["name", "target"],
                 },
@@ -88,10 +90,12 @@ class SignalSniperDiadem(BaseDiadem):
                 # Allow registering watch even if target is temporarily unreachable
                 snapshot, digest = "", ""
 
+            watch_for = str(args.get("watch_for") or "").strip()
             watch = SignalWatch(
                 name=name,
                 target=target,
                 mode=mode,
+                watch_for=watch_for,
                 last_hash=digest,
                 last_snapshot=snapshot,
                 last_checked_at=datetime.now(timezone.utc),
@@ -100,10 +104,11 @@ class SignalSniperDiadem(BaseDiadem):
             ctx.db.add(watch)
             await ctx.db.commit()
             await ctx.db.refresh(watch)
+            cond_note = f" (alerting when `{watch_for}` appears)" if watch_for else ""
             return ToolResult(
                 ok=True,
-                data={"id": watch.id, "name": watch.name, "target": watch.target, "mode": watch.mode},
-                summary=f"Signal Sniper is now watching **{watch.name}** (`{watch.mode}`: `{watch.target}`). I'll alert you whenever it changes.",
+                data={"id": watch.id, "name": watch.name, "target": watch.target, "mode": watch.mode, "watch_for": watch_for},
+                summary=f"Signal Sniper is now watching **{watch.name}** (`{watch.mode}`: `{watch.target}`){cond_note}. I'll alert you whenever it meaningfully changes.",
             )
 
         if tool_name == "list_watches":
@@ -140,18 +145,50 @@ class SignalSniperDiadem(BaseDiadem):
                 except Exception:
                     continue
                 prev_hash = w.last_hash or ""
+                prev_snap = w.last_snapshot or ""
                 w.last_checked_at = datetime.now(timezone.utc)
                 if digest and prev_hash and digest != prev_hash:
-                    changed.append({"name": w.name, "target": w.target, "preview": snap[:300]})
-                    # Persist an automatic Signal Alert Note in the Vault
-                    note = Note(
-                        title=f"Signal Alert: {w.name}",
-                        markdown_body=f"**Change detected** on `{w.target}`\n\n{snap[:1200]}",
-                        tags=["signal_sniper", "alert"],
-                        source_type="signal_sniper",
-                        source_url=w.target if w.mode == "url" else None,
-                    )
-                    ctx.db.add(note)
+                    # Semantic diff guard: ignore trivial <4% churn (timestamps, view counters)
+                    similarity = difflib.SequenceMatcher(None, prev_snap[:1500], snap[:1500]).ratio() if prev_snap else 0.0
+                    change_ratio = 1.0 - similarity
+                    cond = (w.watch_for or "").strip().lower()
+                    cond_hit = (not cond) or (cond in snap.lower())
+                    if change_ratio >= 0.04 and cond_hit:
+                        delta_summary = snap[:300]
+                        try:
+                            diff_msg = await ctx.llm.chat(
+                                messages=[
+                                    {
+                                        "role": "system",
+                                        "content": (
+                                            "Compare PREVIOUS vs CURRENT webpage snapshots. "
+                                            "If ONLY trivial timestamps/ads changed, reply strictly `NO_MATERIAL_CHANGE`. "
+                                            "Otherwise summarize ONLY what meaningfully changed in 2-3 factual English bullets."
+                                        ),
+                                    },
+                                    {"role": "user", "content": f"PREVIOUS:\n{prev_snap[:1000]}\n\nCURRENT:\n{snap[:1000]}"},
+                                ],
+                                role="agent",
+                                temperature=0.1,
+                                max_tokens=200,
+                            )
+                            if "NO_MATERIAL_CHANGE" in diff_msg.upper():
+                                w.last_hash = digest
+                                w.last_snapshot = snap
+                                continue
+                            if diff_msg.strip():
+                                delta_summary = diff_msg.strip()
+                        except Exception:
+                            pass
+                        changed.append({"name": w.name, "target": w.target, "preview": delta_summary})
+                        note = Note(
+                            title=f"Signal Alert: {w.name}",
+                            markdown_body=f"**Meaningful change detected** on `{w.target}`\n\n{delta_summary}\n\n---\n{snap[:1000]}",
+                            tags=["signal_sniper", "alert"],
+                            source_type="signal_sniper",
+                            source_url=w.target if w.mode == "url" else None,
+                        )
+                        ctx.db.add(note)
                 if digest:
                     w.last_hash = digest
                     w.last_snapshot = snap

@@ -11,7 +11,15 @@ tools:
     default_tier: auto_act
   list_tasks:
     default_tier: auto_act
+  search_tasks:
+    default_tier: auto_act
   complete_task:
     default_tier: auto_act
+  add_subtask:
+    default_tier: auto_act
+  toggle_subtask:
+    default_tier: auto_act
+  sync_to_google_calendar:
+    default_tier: draft_approve
   delete_task:
     default_tier: draft_approve

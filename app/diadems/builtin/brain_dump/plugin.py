@@ -48,6 +48,8 @@ class BrainDumpDiadem(BaseDiadem):
             '  {"tool": "notetaker.save_note", "args": {"title": str, "markdown_body": str, "tags": [str]}},\n'
             '  {"tool": "google_calendar.create_event", "args": {"summary": str, "start_iso": str, "location": str|null}},\n'
             '  {"tool": "email.send_email", "args": {"to": str, "subject": str, "body": str}},\n'
+            '  {"tool": "signal_sniper.create_watch", "args": {"name": str, "target": str, "watch_for": str|null}},\n'
+            '  {"tool": "sourcing.research_and_save", "args": {"topic": str}},\n'
             '  {"tool": "memory.upsert_fact", "args": {"key": str, "category": str, "fact": str}}\n'
             "]}\n"
             "Rules:\n"
