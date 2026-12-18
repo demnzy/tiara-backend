@@ -160,14 +160,33 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                     .limit(limit)
                 )
             ).scalars().all()
-            transcript_lines = [
-                f"- [{m.created_at.strftime('%H:%M') if m.created_at else '--:--'}] {m.sender}: {m.content[:240]}"
-                for m in reversed(rows)
-            ]
+            def _is_noise_jid(jid: str) -> bool:
+                low = (jid or "").lower()
+                return (
+                    low == "status@broadcast"
+                    or low.endswith("@broadcast")
+                    or low.endswith("@newsletter")
+                )
 
-            # If webhook logs are empty, also pull a live read-only chat overview directly from WAHA
+            transcript_lines: list[str] = []
+            seen_snippets: set[str] = set()
+            for m in reversed(rows):
+                if _is_noise_jid(m.sender or ""):
+                    continue
+                clean_body = " ".join((m.content or "").split())[:260]
+                if not clean_body:
+                    continue
+                sig = f"{(m.sender or '').lower()}::{clean_body[:80].lower()}"
+                if sig in seen_snippets:
+                    continue
+                seen_snippets.add(sig)
+                ts = m.created_at.strftime("%H:%M") if m.created_at else "--:--"
+                transcript_lines.append(f'- [{ts}] {m.sender}: "{clean_body}"')
+
+            # Always also pull live read-only chat overview from WAHA so recent DMs & Groups
+            # appear even when only a few webhook events have arrived since pairing.
             waha_diag: str | None = None
-            if not transcript_lines and ctx.settings.waha_tiara_url:
+            if ctx.settings.waha_tiara_url:
                 try:
                     base_url, api_key, session = self._resolve_endpoint("tiara", ctx.settings)
                     headers = {"X-Api-Key": api_key} if api_key else {}
@@ -212,6 +231,8 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                             chats = ov.json() if isinstance(ov.json(), list) else []
                             for ch in chats:
                                 chat_id_str = str(ch.get("id") or "")
+                                if _is_noise_jid(chat_id_str):
+                                    continue
                                 name = str(ch.get("name") or chat_id_str or "Unknown")
                                 kind = "Group" if chat_id_str.endswith("@g.us") else "DM"
                                 last_msg = ch.get("lastMessage") or {}
@@ -226,6 +247,10 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                                 ).strip()
                                 if body:
                                     clean_body = " ".join(body.split())[:260]
+                                    sig = f"{name.lower()}::{clean_body[:80].lower()}"
+                                    if sig in seen_snippets:
+                                        continue
+                                    seen_snippets.add(sig)
                                     transcript_lines.append(f'- [{kind}] {name}: "{clean_body}"')
                         elif ov.status_code >= 400:
                             waha_diag = f"WAHA chats/overview returned HTTP {ov.status_code}: {ov.text[:160]}"

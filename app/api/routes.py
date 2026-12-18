@@ -695,6 +695,9 @@ async def waha_webhook(
         return {"ignored": True, "reason": "self-sent message"}
 
     sender_id = str(msg.get("from", ""))
+    # Ignore WhatsApp Statuses and Channels/Newsletters — only profile real DMs & Groups
+    if sender_id == "status@broadcast" or sender_id.endswith("@broadcast") or sender_id.endswith("@newsletter"):
+        return {"ignored": True, "reason": "status or newsletter broadcast"}
     sender_name = str(msg.get("_data", {}).get("notifyName") or sender_id)
     text = str(msg.get("body", "")).strip()
     if not text:
