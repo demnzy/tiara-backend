@@ -1609,7 +1609,7 @@ class TiaraOrchestrator:
             "RULES:\n"
             "- Respect existing calendar events in [LIVE_CONTEXT] — NEVER double-book.\n"
             "- ONLY use `sourcing.web_search` if the goal actually needs external real-world info (travel, prices, news). For a study plan or task sprint, use `tasks_calendar.create_task`, `google_calendar.create_event`, and `notetaker.save_note`!\n"
-            "- Write real, specific `title`, `detail`, and concrete `args` (e.g. actual time blocks and a full Markdown schedule in `markdown_body`).\n"
+            "- Keep every `title`, `detail`, and `args` value ultra-concise (1 short sentence max — NEVER write long essays inside JSON).\n"
             "- Use exact `diadem` names from the tool list (`tasks_calendar`, `google_calendar`, `notetaker`, `sourcing`, `email`, `waha_whatsapp`, `signal_sniper`).\n"
             "Output ONLY valid JSON in English:\n"
             '{"title": "<crisp plan title>", "overview": "<2-3 sentence tailored strategy referencing his real schedule/priorities>", "steps": [\n'
@@ -1628,7 +1628,7 @@ class TiaraOrchestrator:
         overview = ""
         steps: list[dict[str, Any]] = []
         try:
-            raw = await self.llm.chat(messages=msgs, role="agent", temperature=0.22, max_tokens=600, json_mode=True)
+            raw = await self.llm.chat(messages=msgs, role="agent", temperature=0.22, max_tokens=300, json_mode=True)
             parsed = json.loads(raw)
             if isinstance(parsed, dict):
                 if parsed.get("title"):

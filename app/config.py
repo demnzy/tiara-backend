@@ -35,7 +35,7 @@ class Settings(BaseSettings):
     ollama_api_key: str = "ollama"
     voice_model_name: str = "tobi-voice"
     agent_model_name: str = "tiara-agent"
-    llm_timeout_seconds: float = 120.0
+    llm_timeout_seconds: float = 180.0
 
     # Local Embeddings & Lazy STT (16GB m7i.xlarge comfortably runs Whisper `small` int8 ~280MB)
     embedding_model_name: str = "BAAI/bge-small-en-v1.5"
