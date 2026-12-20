@@ -770,6 +770,16 @@ async def waha_webhook(
 
     orch = request.app.state.orchestrator
     if endpoint == "tiara":
+        # Safety lock: never execute group messages (@g.us), non-owner numbers, or personal read-only
+        # WhatsApp messages as owner commands — route them strictly to read-only profiling!
+        owner_digits = "".join(ch for ch in (settings.owner_phone_e164 or "") if ch.isdigit())
+        sender_digits = "".join(ch for ch in sender_id.split("@", 1)[0] if ch.isdigit())
+        is_owner_dm = (not sender_id.endswith("@g.us")) and (not owner_digits or sender_digits == owner_digits)
+        if not is_owner_dm:
+            result = await orch.handle_external_contact_message(
+                db=db, sender_phone=sender_id, sender_name=sender_name, text=text, channel="waha_personal"
+            )
+            return {"endpoint": endpoint, "handled": True, "mode": "read_only_profiled", **result}
         result = await orch.handle_owner_message(db=db, text=text, channel="waha_tiara")
         return {"endpoint": endpoint, "handled": True, "reply": result.get("reply"), "tool_result": result.get("tool_result")}
 
