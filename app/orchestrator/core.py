@@ -1076,7 +1076,10 @@ class TiaraOrchestrator:
         user_prompt = extracted_prompt or (f"Help me with {scoped_diadem}." if scoped_diadem else cleaned)
 
         # Emit immediate status frame so reverse proxies & clients know SSE is alive
-        yield f"data: {json.dumps({'type': 'status', 'text': f'Thinking with {scoped_diadem}…' if scoped_diadem else 'Thinking…'}, ensure_ascii=False)}\n\n"
+        _status_label = {"__plan__": "Planning", "__followup__": "Thinking through follow-ups"}.get(
+            scoped_diadem or "", f"Thinking with {scoped_diadem}" if scoped_diadem else "Thinking"
+        )
+        yield f"data: {json.dumps({'type': 'status', 'text': _status_label + '…'}, ensure_ascii=False)}\n\n"
 
         db.add(MessageLog(channel=channel, direction="inbound", sender=self.settings.owner_name, content=cleaned))
         await db.commit()
@@ -1086,11 +1089,45 @@ class TiaraOrchestrator:
         # Instant deterministic fast-paths (0ms LLM wait) for unambiguous commands:
         # 1) `/briefing`, 2) `/dump` Brain Dump Orchestrator, 3) explicit `/notes Title: Body`, 4) direct `/tasks ...`
         if scoped_diadem == "__followup__":
+            # Resolve the ORIGINAL goal + every answer given so far (never "Help me with __followup__." or bare "Selected: X")
+            raw_body = (extracted_prompt or "").strip()
+            fu_prefix_re = re.compile(r"(?i)^/(?:followup|follow_up)\b\s*")
+            original_goal = ""
+            answers: list[str] = []
+            for m in reversed(history or []):
+                if m.get("role") != "user":
+                    continue
+                content = str(m.get("content", "")).strip()
+                body = fu_prefix_re.sub("", content).strip()
+                if body.lower().startswith("selected:"):
+                    answers.insert(0, body.split(":", 1)[1].strip())
+                    continue
+                if body:
+                    original_goal = body
+                    break
+            if raw_body.lower().startswith("selected:"):
+                answers.append(raw_body.split(":", 1)[1].strip())
+            elif raw_body:
+                original_goal, answers = raw_body, []
+            original_goal = original_goal or "my current priorities and schedule"
+            eff_prompt = original_goal + (
+                "\nAnswers so far: " + "; ".join(a for a in answers if a) if answers else ""
+            )
             yield f"data: {json.dumps({'type': 'tool_start', 'diadem': 'followup', 'tool': 'clarify'}, ensure_ascii=False)}\n\n"
             static_dossier = await self.memory.build_static_dossier(db)
-            live_ctx = await self._build_live_planning_context(db, user_prompt, ctx)
+            live_ctx = await self._build_live_planning_context(db, eff_prompt, ctx)
+            # Count recent consecutive follow-up turns: after 2 answers, auto-build the tailored Plan!
+            fu_turns = len([a for a in answers if a])
+            if fu_turns >= 2:
+                res = await self._execute_plan_mode(db=db, goal=eff_prompt, history=history, mem_block=static_dossier)
+                if res.get("plan_card"):
+                    yield f"data: {json.dumps({'type': 'plan_card', 'plan': res['plan_card']}, ensure_ascii=False)}\n\n"
+                db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=res["reply"]))
+                await db.commit()
+                yield f"data: {json.dumps({'type': 'done', **res}, ensure_ascii=False)}\n\n"
+                return
             res = await self._execute_followup_mode(
-                prompt=user_prompt, history=history, mem_block=static_dossier, live_ctx=live_ctx
+                prompt=eff_prompt, history=history, mem_block=static_dossier, live_ctx=live_ctx, round_num=fu_turns + 1
             )
             if res.get("followup_card"):
                 yield f"data: {json.dumps({'type': 'followup_card', 'followup': res['followup_card']}, ensure_ascii=False)}\n\n"
@@ -1470,23 +1507,25 @@ class TiaraOrchestrator:
         history: list[dict[str, str]] | None = None,
         mem_block: str = "",
         live_ctx: str = "",
+        round_num: int = 1,
     ) -> dict[str, Any]:
         """Context-aware Interactive Follow-Up Interview: asks 1 sharp, grounded question at a time
-        with recommended quick-option pills, then hands off seamlessly to `/plan`."""
+        with concrete answer options (never repeating prior options), max 2 rounds -> hands off to `/plan`."""
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC (%A)")
         sys_p = (
-            f"You are Tiara, {self.settings.owner_name}'s Chief-of-Staff strategist in Follow-Up Interview Mode.\n"
+            f"You are Tiara, {self.settings.owner_name}'s Chief-of-Staff strategist in Follow-Up Interview Mode (Round {round_num} of 2).\n"
             f"Now: {now_iso} (Location: Minna, Nigeria; TZ: WAT).\n"
-            "Use the LIVE CONTEXT below (his real calendar, tasks, notes, profile) to ask ONE razor-sharp, high-leverage "
-            "clarifying question that genuinely shapes the final plan — NEVER ask generic filler questions.\n"
-            "If the conversation history already answers the key questions (2+ follow-up turns), set `ready_for_plan` to true "
-            "and summarize the aligned scope.\n"
+            "STRICT INTERVIEW RULES:\n"
+            "1. Ask ONE concrete, specific clarifying question about the user's goal (e.g. which topic/course, target duration, or deadline).\n"
+            "2. Every option in `options` MUST be a DIRECT, CONCRETE answer to the question you just asked (e.g. if you ask 'Which math topic?', options MUST be concrete topics like 'Calculus / Differential Equations', 'Linear Algebra', 'Engineering Math Problem Sets' — NEVER generic meta-options or anything already asked/chosen in history!).\n"
+            "3. NEVER mention the word 'followup' or '__followup__' in your question.\n"
+            f"4. Set `ready_for_plan` to {'true' if round_num >= 2 else 'false'}.\n"
             "Output ONLY valid JSON in English:\n"
-            '{"question": "<specific, context-grounded clarifying question>", '
-            '"options": ["(Recommended) <smart default tailored to his context>", "<concrete alternative 2>", "<concrete alternative 3>"], '
-            '"context_note": "<1 concise sentence referencing his real schedule/tasks explaining why this matters>", '
-            '"ready_for_plan": false, '
-            '"plan_prompt": "<exact /plan command summarizing everything agreed so far>"}\n'
+            '{"question": "<specific clarifying question>", '
+            '"options": ["(Recommended) <concrete answer 1>", "<concrete answer 2>", "<concrete answer 3>"], '
+            '"context_note": "<1 short sentence referencing his real schedule/tasks>", '
+            f'"ready_for_plan": {"true" if round_num >= 2 else "false"}, '
+            '"plan_prompt": "<exact /plan command combining the original goal + all answers so far>"}\n'
             + (f"\n[LIVE_CONTEXT]\n{live_ctx}\n" if live_ctx else "")
             + (f"\n{mem_block}\n" if mem_block else "")
         )
@@ -1495,14 +1534,14 @@ class TiaraOrchestrator:
             msgs.extend(history[-6:])
         msgs.append({"role": "user", "content": prompt})
 
-        question = f"Before I design your plan for **{prompt[:80]}**, what is your top priority or constraint?"
+        question = f"Before I build your plan for **{prompt[:80]}**, what is your main focus?"
         options = [
-            "(Recommended) Prioritize highest-impact items around my current calendar",
-            "Keep it lightweight and focused (2-3 hours max)",
-            "Go deep & comprehensive with time-blocks",
+            "(Recommended) Core concepts + worked problem sets",
+            "Past questions & exam-speed timed drills",
+            "Quick 2-hour high-yield summary",
         ]
         context_note = ""
-        ready_for_plan = False
+        ready_for_plan = round_num >= 2
         plan_prompt = f"/plan {prompt}"
         try:
             raw = await self.llm.chat(messages=msgs, role="agent", temperature=0.25, max_tokens=280, json_mode=True)
@@ -1513,7 +1552,7 @@ class TiaraOrchestrator:
                 if isinstance(parsed.get("options"), list) and len(parsed["options"]) >= 2:
                     options = [str(o).strip() for o in parsed["options"][:4] if str(o).strip()]
                 context_note = str(parsed.get("context_note") or "").strip()
-                ready_for_plan = bool(parsed.get("ready_for_plan", False))
+                ready_for_plan = bool(parsed.get("ready_for_plan", round_num >= 2))
                 if parsed.get("plan_prompt"):
                     plan_prompt = str(parsed["plan_prompt"]).strip()
                     if not plan_prompt.startswith("/plan"):
@@ -1529,6 +1568,7 @@ class TiaraOrchestrator:
             "context_prompt": prompt,
             "ready_for_plan": ready_for_plan,
             "plan_prompt": plan_prompt,
+            "round": round_num,
         }
         return {
             "reply": reply,
@@ -1588,7 +1628,7 @@ class TiaraOrchestrator:
         overview = ""
         steps: list[dict[str, Any]] = []
         try:
-            raw = await self.llm.chat(messages=msgs, role="agent", temperature=0.22, max_tokens=480, json_mode=True)
+            raw = await self.llm.chat(messages=msgs, role="agent", temperature=0.22, max_tokens=600, json_mode=True)
             parsed = json.loads(raw)
             if isinstance(parsed, dict):
                 if parsed.get("title"):
@@ -1597,6 +1637,8 @@ class TiaraOrchestrator:
                 for idx, st in enumerate((parsed.get("steps") or [])[:5], start=1):
                     if not isinstance(st, dict):
                         continue
+                    step_title = str(st.get("title") or st.get("action") or "").strip()
+                    step_detail = str(st.get("detail") or st.get("description") or "").strip()
                     raw_d = str(st.get("diadem") or "").strip().lower()
                     raw_t = str(st.get("tool") or "").strip()
                     if "." in raw_t:
@@ -1606,16 +1648,25 @@ class TiaraOrchestrator:
                     # Resolve aliases (`tasks` -> `tasks_calendar`, `calendar` -> `google_calendar`, `notes` -> `notetaker`)
                     d_name = _SLASH_ALIASES.get(raw_d, raw_d)
                     if d_name not in self.registry.diadems:
-                        # Infer diadem from tool name if model omitted or misspelled diadem
                         for cand_d, cand_inst in self.registry.diadems.items():
-                            if cand_d == "brain_dump":
+                            if cand_d == "brain_dump" or getattr(cand_inst, "diadem_type", "python") != "python":
                                 continue
-                            cand_tools = {t.name for t in await cand_inst.get_tools()}
+                            try:
+                                cand_tools = {t.name for t in await cand_inst.get_tools()}
+                            except Exception:
+                                continue
                             if raw_t in cand_tools:
                                 d_name = cand_d
                                 break
+                    step_args = st.get("args") if isinstance(st.get("args"), dict) else {}
+                    # Never discard a thoughtful model step just because it invented a conceptual diadem name!
                     if d_name not in self.registry.diadems:
-                        continue
+                        if any(k in (step_title + " " + step_detail).lower() for k in ("note", "summary", "timetable", "vault", "outline")):
+                            d_name, raw_t = "notetaker", "save_note"
+                            step_args = step_args or {"title": step_title or title, "markdown_body": step_detail or step_title, "tags": ["plan"]}
+                        else:
+                            d_name, raw_t = "tasks_calendar", "create_task"
+                            step_args = step_args or {"title": step_title or f"Step {idx}", "due_text": "tomorrow", "priority": "high"}
                     is_write = not (
                         raw_t.startswith(("list_", "get_", "search_", "check_", "fetch_", "compile_", "summarize_", "read_"))
                         or raw_t in ("draft_reply_suggestion", "create_task", "save_note", "create_watch", "web_search", "research_and_save")
@@ -1623,11 +1674,11 @@ class TiaraOrchestrator:
                     steps.append(
                         {
                             "index": len(steps) + 1,
-                            "title": str(st.get("title") or f"Run {d_name}.{raw_t}").strip(),
-                            "detail": str(st.get("detail") or "").strip(),
+                            "title": step_title or f"Run {d_name}.{raw_t}",
+                            "detail": step_detail,
                             "diadem": d_name,
                             "tool": raw_t,
-                            "args": st.get("args") if isinstance(st.get("args"), dict) else {},
+                            "args": step_args,
                             "depends_on_previous": bool(st.get("depends_on_previous", False)),
                             "requires_approval": is_write,
                             "status": "pending",

@@ -721,3 +721,57 @@ def test_followup_mode_and_chained_plan_execution(tmp_path: Path) -> None:
         assert exec_body["approval_cards"][0]["tool_name"] == "send_email"
         tasks = client.get("/v1/tasks", headers=headers).json()
         assert any("Draft ETH Zurich SOP" in t["title"] for t in tasks)
+
+
+def test_followup_never_loops_and_hands_off_to_plan_after_two_answers(tmp_path: Path) -> None:
+    """Reproduces the reported loop: goal -> pick option -> pick option must produce a plan_card,
+    must never echo `__followup__`, and must keep the ORIGINAL goal in context."""
+    app, _, fake_llm = _make_app(tmp_path)
+
+    def _sse(client, headers, message, history):
+        r = client.post("/v1/chat/stream", json={"message": message, "history": history}, headers=headers)
+        assert r.status_code == 200
+        events = [json.loads(line[6:]) for line in r.text.splitlines() if line.startswith("data: ")]
+        return {e["type"]: e for e in events}
+
+    with TestClient(app) as client:
+        headers = _auth(client)
+        goal = "/followup I need a study plan for my math course tomorrow"
+        fake_llm.next_json = json.dumps(
+            {"question": "Which math topic?", "options": ["(Recommended) Calculus", "Linear Algebra"], "ready_for_plan": False}
+        )
+        r1 = _sse(client, headers, goal, [])
+        assert "followup_card" in r1
+        assert "__followup__" not in json.dumps(r1)
+
+        hist = [{"role": "user", "content": goal}, {"role": "assistant", "content": "Which math topic?"}]
+        fake_llm.next_json = json.dumps(
+            {"question": "How many hours?", "options": ["(Recommended) 3 hours", "5 hours"], "ready_for_plan": True}
+        )
+        r2 = _sse(client, headers, "/followup Selected: (Recommended) Calculus", hist)
+        assert "followup_card" in r2
+        assert r2["followup_card"]["followup"]["round"] == 2
+        assert "math course" in r2["followup_card"]["followup"]["context_prompt"]
+
+        hist += [
+            {"role": "user", "content": "/followup Selected: (Recommended) Calculus"},
+            {"role": "assistant", "content": "How many hours?"},
+        ]
+        fake_llm.next_json = json.dumps(
+            {
+                "title": "Calculus Sprint for Tomorrow",
+                "overview": "3-hour calculus block.",
+                "steps": [
+                    {"title": "Block 9-12 Calculus", "detail": "Limits & derivatives", "diadem": "study", "tool": "block"},
+                    {"title": "Save timetable", "detail": "Vault timetable note", "diadem": "notes", "tool": "save_note",
+                     "args": {"title": "Calc timetable", "markdown_body": "9-12 Calculus"}},
+                ],
+            }
+        )
+        r3 = _sse(client, headers, "/followup Selected: (Recommended) 3 hours", hist)
+        assert "plan_card" in r3, "Follow-Up must hand off to a plan after 2 answers instead of looping"
+        steps = r3["plan_card"]["plan"]["steps"]
+        assert len(steps) == 2
+        assert steps[0]["title"] == "Block 9-12 Calculus"  # invented diadem kept, not dropped
+        assert steps[0]["diadem"] == "tasks_calendar"
+        assert steps[1]["diadem"] == "notetaker"  # alias `notes` resolved
