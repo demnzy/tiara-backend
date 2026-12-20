@@ -1605,16 +1605,16 @@ class TiaraOrchestrator:
         sys_p = (
             f"You are Tiara, {self.settings.owner_name}'s Chief-of-Staff Planner (300L Mechatronics Engineering, FUTMinna, Minna, Nigeria; TZ: WAT).\n"
             f"Now: {now_iso}.\n"
-            "Design a genuinely smart, tailored 3 to 5 step executable plan grounded in [LIVE_CONTEXT] below.\n"
+            "Design a genuinely smart, tailored 3 to 4 step executable plan grounded in [LIVE_CONTEXT] below.\n"
             "RULES:\n"
             "- Respect existing calendar events in [LIVE_CONTEXT] — NEVER double-book.\n"
-            "- ONLY use `sourcing.web_search` if the goal actually needs external real-world info (travel, prices, news). For a study plan or task sprint, use `tasks_calendar.create_task`, `google_calendar.create_event`, and `notetaker.save_note`!\n"
-            "- Keep every `title`, `detail`, and `args` value ultra-concise (1 short sentence max — NEVER write long essays inside JSON).\n"
-            "- Use exact `diadem` names from the tool list (`tasks_calendar`, `google_calendar`, `notetaker`, `sourcing`, `email`, `waha_whatsapp`, `signal_sniper`).\n"
+            "- ONLY use `sourcing.web_search` if external info (routes, prices, tutorials) is genuinely needed.\n"
+            "- Keep JSON COMPACT (under 250 tokens total): short 1-sentence `overview`, short `title`, short `detail`, and concise `args`.\n"
+            "- Use exact `diadem` names: `tasks_calendar`, `google_calendar`, `notetaker`, `sourcing`, `email`, `waha_whatsapp`, `signal_sniper`.\n"
             "Output ONLY valid JSON in English:\n"
-            '{"title": "<crisp plan title>", "overview": "<2-3 sentence tailored strategy referencing his real schedule/priorities>", "steps": [\n'
-            '  {"title": "<specific step>", "detail": "<exact concrete deliverable/time-block>", '
-            '"diadem": "<exact_diadem>", "tool": "<exact_tool>", "args": {...}, "depends_on_previous": false}\n'
+            '{"title": "<short title>", "overview": "<1-2 sentence strategy>", "steps": [\n'
+            '  {"title": "<specific step>", "detail": "<short 1-line deliverable>", '
+            '"diadem": "<diadem>", "tool": "<tool>", "args": {...}}\n'
             "]}\n"
             f"Tools:\n{compact_catalog}\n"
             + (f"\n[LIVE_CONTEXT]\n{live_ctx}\n" if live_ctx else "")
@@ -1628,8 +1628,26 @@ class TiaraOrchestrator:
         overview = ""
         steps: list[dict[str, Any]] = []
         try:
-            raw = await self.llm.chat(messages=msgs, role="agent", temperature=0.22, max_tokens=300, json_mode=True)
-            parsed = json.loads(raw)
+            raw = await self.llm.chat(messages=msgs, role="agent", temperature=0.22, max_tokens=480, json_mode=True)
+            parsed: dict[str, Any] | None = None
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                # Salvage completed step objects even if JSON clipped near the end
+                t_m = re.search(r'"title"\s*:\s*"([^"]+)"', raw)
+                o_m = re.search(r'"overview"\s*:\s*"([^"]+)"', raw)
+                salvaged_steps = []
+                for sm in re.finditer(r'\{[^{}]*"title"\s*:\s*"[^"]+"[^{}]*\}', raw):
+                    try:
+                        salvaged_steps.append(json.loads(sm.group(0)))
+                    except Exception:
+                        continue
+                if salvaged_steps:
+                    parsed = {
+                        "title": t_m.group(1) if t_m else title,
+                        "overview": o_m.group(1) if o_m else "",
+                        "steps": salvaged_steps,
+                    }
             if isinstance(parsed, dict):
                 if parsed.get("title"):
                     title = str(parsed["title"]).strip()[:180]
