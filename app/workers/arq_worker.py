@@ -74,7 +74,12 @@ async def nightly_memory_consolidation(ctx: dict) -> int:
     created = 0
     async with get_session_factory()() as db:
         rows = (
-            await db.execute(select(MessageLog).where(MessageLog.consolidated.is_(False)).order_by(MessageLog.created_at.asc()).limit(100))
+            await db.execute(
+                select(MessageLog)
+                .where(MessageLog.consolidated.is_(False), MessageLog.channel == "api")
+                .order_by(MessageLog.created_at.asc())
+                .limit(100)
+            )
         ).scalars().all()
         if not rows:
             return 0

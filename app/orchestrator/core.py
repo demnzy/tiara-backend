@@ -547,7 +547,7 @@ class TiaraOrchestrator:
         learned_fact_key: str | None = None
         acted_diadem: str | None = None
 
-        if not is_question_or_command(cleaned):
+        if channel == "api" and not is_question_or_command(cleaned):
             try:
                 router_raw = await self.llm.chat(
                     messages=[

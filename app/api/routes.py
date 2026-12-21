@@ -8,7 +8,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, File, Header, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.security import (
@@ -19,7 +19,7 @@ from app.auth.security import (
     verify_waha_hmac,
 )
 from app.config import Settings, get_settings
-from app.db.models import AgentPlan, ApprovalItem, Contact, DPOFeedbackPair, Fact, Note, Task
+from app.db.models import AgentPlan, ApprovalItem, Contact, DPOFeedbackPair, Episode, Fact, Note, Task
 from app.db.session import get_db
 
 router = APIRouter(prefix="/v1")
@@ -389,7 +389,14 @@ async def list_facts(
 ):
     rows = (await db.execute(select(Fact).order_by(Fact.updated_at.desc()))).scalars().all()
     return [
-        {"topic_key": f.topic_key, "category": f.category, "content": f.content, "source": f.source, "previous_versions": f.previous_versions}
+        {
+            "id": f.id,
+            "topic_key": f.topic_key,
+            "category": f.category,
+            "content": f.content,
+            "source": f.source,
+            "previous_versions": f.previous_versions,
+        }
         for f in rows
     ]
 
@@ -404,7 +411,33 @@ async def upsert_fact_endpoint(
     fact = await request.app.state.memory.upsert_fact(
         db=db, topic_key=body.topic_key, category=body.category, content=body.content, source="owner_message"
     )
-    return {"topic_key": fact.topic_key, "content": fact.content, "previous_versions": fact.previous_versions}
+    return {"id": fact.id, "topic_key": fact.topic_key, "content": fact.content, "previous_versions": fact.previous_versions}
+
+
+@router.delete("/memory/facts/{key_or_id:path}")
+async def delete_fact_endpoint(
+    key_or_id: str,
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    row = (
+        await db.execute(select(Fact).where((Fact.id == key_or_id) | (Fact.topic_key == key_or_id)))
+    ).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Fact {key_or_id!r} not found.")
+    await db.delete(row)
+    await db.commit()
+    return {"deleted": True, "topic_key": row.topic_key}
+
+
+@router.delete("/memory/episodes")
+async def clear_episodes_endpoint(
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    res = await db.execute(delete(Episode))
+    await db.commit()
+    return {"deleted_episodes": res.rowcount or 0}
 
 
 @router.get("/health/llm")
