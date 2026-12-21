@@ -41,6 +41,7 @@ class ChatRequest(BaseModel):
     channel: str = "api"
     history: list[dict[str, str]] = []
     active_diadem: str | None = None
+    surface_context: dict[str, Any] | None = None
 
 
 class ApprovalResolveRequest(BaseModel):
@@ -147,6 +148,7 @@ async def chat_with_tiara(
         channel=body.channel,
         history=body.history,
         active_diadem=body.active_diadem,
+        surface_context=body.surface_context,
     )
 
 
@@ -165,6 +167,7 @@ async def stream_chat_with_tiara(
             channel=body.channel,
             history=body.history,
             active_diadem=body.active_diadem,
+            surface_context=body.surface_context,
         ),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},

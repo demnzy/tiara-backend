@@ -775,3 +775,56 @@ def test_followup_never_loops_and_hands_off_to_plan_after_two_answers(tmp_path: 
         assert steps[0]["title"] == "Block 9-12 Calculus"  # invented diadem kept, not dropped
         assert steps[0]["diadem"] == "tasks_calendar"
         assert steps[1]["diadem"] == "notetaker"  # alias `notes` resolved
+
+
+def test_ephemeral_surface_context_injected_without_memory_poisoning(tmp_path: Path) -> None:
+    """Chrome Extension / Android Overlay surface_context must be injected ephemerally and never pollute Facts."""
+    app, _, fake_llm = _make_app(tmp_path)
+    with TestClient(app) as client:
+        headers = _auth(client)
+        facts_before = client.get("/v1/memory/facts", headers=headers).json()
+
+        r = client.post(
+            "/v1/chat",
+            json={
+                "message": "Summarize this page for me",
+                "channel": "chrome_ext",
+                "surface_context": {
+                    "source": "chrome_extension",
+                    "title": "ETH Zurich SSRF 2026",
+                    "url": "https://ethz.ch/ssrf",
+                    "selected_text": "Application deadline is February 15.",
+                    "page_excerpt": "Summer Student Research Fellowship in Robotics & AI.",
+                },
+            },
+            headers=headers,
+        )
+        assert r.status_code == 200
+        last_call = fake_llm.calls[-1]
+        user_msg = last_call["messages"][-1]["content"]
+        assert "[ACTIVE_SCREEN_CONTEXT" in user_msg
+        assert "ETH Zurich SSRF 2026" in user_msg
+        assert "Application deadline is February 15." in user_msg
+        assert last_call["role"] == "agent"
+
+        # Draft-reply mode routes to `tobi-voice` (`role="voice"`)
+        r_draft = client.post(
+            "/v1/chat",
+            json={
+                "message": "Draft a short reply",
+                "channel": "chrome_ext",
+                "surface_context": {
+                    "source": "whatsapp_web",
+                    "mode": "draft_reply",
+                    "title": "Chat with David",
+                    "page_excerpt": "David: bro are we still linking up at 5?",
+                },
+            },
+            headers=headers,
+        )
+        assert r_draft.status_code == 200
+        assert fake_llm.calls[-1]["role"] == "voice"
+
+        # Zero memory poisoning
+        facts_after = client.get("/v1/memory/facts", headers=headers).json()
+        assert len(facts_after) == len(facts_before)

@@ -68,6 +68,36 @@ _UI_WORKSPACES: dict[str, str] = {
 }
 
 
+def _format_surface_context(surface_context: dict[str, Any] | None) -> str:
+    """Format ephemeral browser/overlay screen context for a single turn only (never persisted to memory)."""
+    if not surface_context or not isinstance(surface_context, dict):
+        return ""
+    lines: list[str] = []
+    source = str(surface_context.get("source") or surface_context.get("app_name") or "").strip()
+    title = str(surface_context.get("title") or "").strip()
+    url = str(surface_context.get("url") or "").strip()
+    selected = str(surface_context.get("selected_text") or "").strip()
+    excerpt = str(surface_context.get("page_excerpt") or "").strip()
+    if source:
+        lines.append(f"Surface: {source[:80]}")
+    if title:
+        lines.append(f"Page/Chat Title: {title[:200]}")
+    if url:
+        lines.append(f"URL: {url[:400]}")
+    if selected:
+        lines.append(f"Selected Text:\n{selected[:1000]}")
+    if excerpt:
+        lines.append(f"Visible Context Excerpt:\n{excerpt[:2200]}")
+    if not lines:
+        return ""
+    return (
+        "[ACTIVE_SCREEN_CONTEXT — EPHEMERAL FOR THIS TURN ONLY. "
+        "NEVER SAVE AS A PERMANENT PERSONAL FACT UNLESS EXPLICITLY TOLD.]\n"
+        + "\n".join(lines)
+        + "\n[/ACTIVE_SCREEN_CONTEXT]"
+    )
+
+
 def _format_approval_draft(tool_name: str, args: dict[str, Any]) -> str:
     """Build a crisp, human-readable approval card draft for any write tool (never raw JSON)."""
     if tool_name == "send_email":
@@ -375,6 +405,7 @@ class TiaraOrchestrator:
         channel: str = "api",
         history: list[dict[str, str]] | None = None,
         active_diadem: str | None = None,
+        surface_context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Handle a direct message, `/slash` Diadem command, or Diadem Workspace instruction from Tobi."""
         cleaned = text.strip()
@@ -590,6 +621,7 @@ class TiaraOrchestrator:
 
         # 3. Compose grounded reply via `tiara-agent` (with graceful fallback when Ollama is offline)
         mem_block = await self.memory.build_context_block(db, query=cleaned)
+        surface_block = _format_surface_context(surface_context)
         sys_prompt = ASSISTANT_SYSTEM_PROMPT.format(owner_name=self.settings.owner_name)
         if mem_block:
             sys_prompt += "\n" + mem_block
@@ -599,10 +631,12 @@ class TiaraOrchestrator:
         messages = [{"role": "system", "content": sys_prompt}]
         if history:
             messages.extend(history[-4:])
-        messages.append({"role": "user", "content": cleaned})
+        user_msg = f"{surface_block}\n\n{cleaned}" if surface_block else cleaned
+        messages.append({"role": "user", "content": user_msg})
 
+        llm_role = "voice" if (isinstance(surface_context, dict) and surface_context.get("mode") == "draft_reply") else "agent"
         try:
-            reply = await self.llm.chat(messages=messages, role="agent", temperature=0.35, max_tokens=240)
+            reply = await self.llm.chat(messages=messages, role=llm_role, temperature=0.35, max_tokens=240)
         except Exception:
             # Local preview / Ollama-offline fallback: still run native Diadems & memory!
             lower = cleaned.lower()
@@ -1055,6 +1089,7 @@ class TiaraOrchestrator:
         channel: str = "api",
         history: list[dict[str, str]] | None = None,
         active_diadem: str | None = None,
+        surface_context: dict[str, Any] | None = None,
     ) -> AsyncIterator[str]:
         """Industry-standard ReAct SSE loop: Semantic Tool Retrieval -> Ollama native `tools`
         (with automatic JSON-mode / plain-stream resilience) -> 3-Tier Policy Engine -> typed UI cards."""
@@ -1270,14 +1305,15 @@ class TiaraOrchestrator:
 
         # KV-Prefix-Cache-friendly context split:
         # Static `[CORE_DOSSIER]` stays byte-identical in `system` so Ollama reuses its KV cache!
-        # Dynamic `[RETRIEVED_DETAILS]` goes right before the user's message.
+        # Dynamic `[RETRIEVED_DETAILS]` + ephemeral `[ACTIVE_SCREEN_CONTEXT]` go right before the user's message.
         static_dossier = await self.memory.build_static_dossier(db)
         dynamic_ctx = await self.memory.build_dynamic_context(db, query=user_prompt)
+        surface_block = _format_surface_context(surface_context)
 
         # Single-pass intelligent Diadem execution when user explicitly invokes `/notes`, `/email`, `/sourcing`, etc.
         if scoped_diadem and scoped_diadem in self.registry.diadems:
             yield f"data: {json.dumps({'type': 'tool_start', 'diadem': scoped_diadem, 'tool': 'reasoning'}, ensure_ascii=False)}\n\n"
-            combined_mem = "\n".join(p for p in (static_dossier, dynamic_ctx) if p)
+            combined_mem = "\n".join(p for p in (static_dossier, dynamic_ctx, surface_block) if p)
             scoped_res = await self._execute_scoped_diadem_with_llm(
                 db=db,
                 scoped_diadem=scoped_diadem,
@@ -1312,8 +1348,11 @@ class TiaraOrchestrator:
         messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
         if history:
             messages.extend(history[-4:])
-        user_turn = f"{dynamic_ctx}\n\n{user_prompt}" if dynamic_ctx else user_prompt
+        turn_prefix = "\n\n".join(p for p in (dynamic_ctx, surface_block) if p)
+        user_turn = f"{turn_prefix}\n\n{user_prompt}" if turn_prefix else user_prompt
         messages.append({"role": "user", "content": user_turn})
+
+        llm_role = "voice" if (isinstance(surface_context, dict) and surface_context.get("mode") == "draft_reply") else "agent"
 
         # Layer 1: Only pass native `tools` when the message looks like an explicit action request
         # (never bloat casual greetings like "hello" with 500 tokens of tool JSON schemas!)
@@ -1337,7 +1376,7 @@ class TiaraOrchestrator:
         try:
             try:
                 async for chunk in self.llm.chat_stream(
-                    messages=messages, role="agent", temperature=0.35, max_tokens=240, tools=tools
+                    messages=messages, role=llm_role, temperature=0.35, max_tokens=240, tools=tools
                 ):
                     if chunk["type"] == "token":
                         parts.append(chunk["text"])
