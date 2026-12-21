@@ -33,6 +33,15 @@ _LIVE_WEB_RE = re.compile(
     r"weather\s+in|price\s+of|stock\s+price|search\s+(?:the\s+web|online|google)|"
     r"look\s+up\s+online|web\s+search|research\s+online)\b"
 )
+_CONVERSATIONAL_DRAFT_RE = re.compile(
+    r"(?i)\b(in\s+my\s+voice|draft\s+(?:a\s+)?(?:short\s+|quick\s+|brief\s+)?(?:comment|reply|response|post|tweet|caption|bio|message)|"
+    r"write\s+(?:a\s+)?(?:short\s+|quick\s+|brief\s+)?(?:comment|reply|response|post|tweet|caption)|"
+    r"summarize\s+this|explain\s+this|comment\s+(?:on|for)\s+this|critique\s+this|rewrite\s+this|polish\s+this)\b"
+)
+_VOICE_DRAFT_RE = re.compile(
+    r"(?i)\b(in\s+my\s+voice|draft\s+(?:a\s+)?(?:short\s+|quick\s+|brief\s+)?(?:comment|reply|response|post|tweet)|"
+    r"write\s+(?:a\s+)?(?:short\s+|quick\s+|brief\s+)?(?:comment|reply|response|post|tweet))\b"
+)
 
 _SLASH_ALIASES: dict[str, str] = {
     "tasks": "tasks_calendar",
@@ -414,9 +423,19 @@ class TiaraOrchestrator:
 
         # 0. Explicit `/slash` Diadem invocation -> structural/retry inference -> neural semantic embedding router
         slash_diadem, slash_body = self._extract_slash_diadem(cleaned, active_diadem)
-        if slash_diadem is None:
+        is_quoted_or_draft = (
+            cleaned.startswith(">")
+            or bool(_CONVERSATIONAL_DRAFT_RE.search(cleaned))
+            or (isinstance(surface_context, dict) and surface_context.get("mode") == "draft_reply")
+        )
+        if slash_diadem is None and not is_quoted_or_draft:
             slash_diadem, slash_body = self._infer_diadem_intent(cleaned, history=history)
-        if slash_diadem is None and not re.search(r"\b(my\s+(?:cgpa|gpa|profile|bio|rank|school|university|name))\b", cleaned, re.IGNORECASE):
+        if (
+            slash_diadem is None
+            and not is_quoted_or_draft
+            and not surface_context
+            and not re.search(r"\b(my\s+(?:cgpa|gpa|profile|bio|rank|school|university|name))\b", cleaned, re.IGNORECASE)
+        ):
             sem_diadem = await self.registry.infer_diadem_semantically(cleaned, self.memory.embedder)
             if sem_diadem:
                 slash_diadem, slash_body = sem_diadem, cleaned
@@ -634,7 +653,11 @@ class TiaraOrchestrator:
         user_msg = f"{surface_block}\n\n{cleaned}" if surface_block else cleaned
         messages.append({"role": "user", "content": user_msg})
 
-        llm_role = "voice" if (isinstance(surface_context, dict) and surface_context.get("mode") == "draft_reply") else "agent"
+        is_voice_draft = (
+            (isinstance(surface_context, dict) and surface_context.get("mode") == "draft_reply")
+            or bool(_VOICE_DRAFT_RE.search(cleaned))
+        )
+        llm_role = "voice" if is_voice_draft else "agent"
         try:
             reply = await self.llm.chat(messages=messages, role=llm_role, temperature=0.35, max_tokens=240)
         except Exception:
@@ -1102,9 +1125,19 @@ class TiaraOrchestrator:
 
         # Parse optional `/diadem` mention -> structural/retry inference -> neural semantic embedding router
         scoped_diadem, extracted_prompt = self._extract_slash_diadem(cleaned, active_diadem)
-        if scoped_diadem is None:
+        is_quoted_or_draft = (
+            cleaned.startswith(">")
+            or bool(_CONVERSATIONAL_DRAFT_RE.search(cleaned))
+            or (isinstance(surface_context, dict) and surface_context.get("mode") == "draft_reply")
+        )
+        if scoped_diadem is None and not is_quoted_or_draft:
             scoped_diadem, extracted_prompt = self._infer_diadem_intent(cleaned, history=history)
-        if scoped_diadem is None and not re.search(r"\b(my\s+(?:cgpa|gpa|profile|bio|rank|school|university|name))\b", cleaned, re.IGNORECASE):
+        if (
+            scoped_diadem is None
+            and not is_quoted_or_draft
+            and not surface_context
+            and not re.search(r"\b(my\s+(?:cgpa|gpa|profile|bio|rank|school|university|name))\b", cleaned, re.IGNORECASE)
+        ):
             sem_diadem = await self.registry.infer_diadem_semantically(cleaned, self.memory.embedder)
             if sem_diadem:
                 scoped_diadem, extracted_prompt = sem_diadem, cleaned
@@ -1352,14 +1385,18 @@ class TiaraOrchestrator:
         user_turn = f"{turn_prefix}\n\n{user_prompt}" if turn_prefix else user_prompt
         messages.append({"role": "user", "content": user_turn})
 
-        llm_role = "voice" if (isinstance(surface_context, dict) and surface_context.get("mode") == "draft_reply") else "agent"
+        is_voice_draft = (
+            (isinstance(surface_context, dict) and surface_context.get("mode") == "draft_reply")
+            or bool(_VOICE_DRAFT_RE.search(user_prompt))
+        )
+        llm_role = "voice" if is_voice_draft else "agent"
 
         # Layer 1: Only pass native `tools` when the message looks like an explicit action request
-        # (never bloat casual greetings like "hello" with 500 tokens of tool JSON schemas!)
+        # (never bloat casual greetings or conversational draft/comment requests with tool JSON schemas!)
         tools: list[dict[str, Any]] | None = None
-        if not is_question_or_command(user_prompt) and len(user_prompt.split()) >= 4:
+        if not is_quoted_or_draft and not is_voice_draft and not is_question_or_command(user_prompt) and len(user_prompt.split()) >= 4:
             if re.search(
-                r"\b(remind|schedule|task|deadline|note|save|email|mail|send|draft|whatsapp|search|research|briefing|calendar)\b",
+                r"\b(remind|schedule|task|deadline|note|save|email|mail|send|whatsapp|search|research|briefing|calendar)\b",
                 user_prompt,
                 re.IGNORECASE,
             ):

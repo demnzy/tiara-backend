@@ -828,3 +828,22 @@ def test_ephemeral_surface_context_injected_without_memory_poisoning(tmp_path: P
         # Zero memory poisoning
         facts_after = client.get("/v1/memory/facts", headers=headers).json()
         assert len(facts_after) == len(facts_before)
+
+        # Quoted post + "draft a comment in my voice" must NEVER be hijacked into notetaker.save_note
+        notes_before = client.get("/v1/notes", headers=headers).json()
+        r_quote = client.post(
+            "/v1/chat/stream",
+            json={
+                "message": '> "I saw on Reddit a guy asking Astra 6.3 to find an open math problem and one shot it."\n\nhelp me draft a comment for this posy in my voice',
+                "channel": "chrome_ext",
+                "surface_context": {
+                    "source": "chrome_extension",
+                    "selected_text": "I saw on Reddit a guy asking Astra 6.3 to find an open math problem and one shot it.",
+                },
+            },
+            headers=headers,
+        )
+        assert r_quote.status_code == 200
+        assert "Saved note" not in r_quote.text
+        assert fake_llm.calls[-1]["role"] == "voice"
+        assert len(client.get("/v1/notes", headers=headers).json()) == len(notes_before)
