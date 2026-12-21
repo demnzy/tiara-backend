@@ -18,7 +18,7 @@ from app.diadems.base import DiademContext
 from app.diadems.registry import DiademRegistry
 from app.events.bus import EventBus
 from app.llm.client import DualModelClient
-from app.memory.service import MemoryService, is_question_or_command
+from app.memory.service import MemoryService, _EXPLICIT_TEACH_RE, is_question_or_command
 
 _APPROVAL_CMD_RE = re.compile(
     r"(?i)^(approve|reject|edit)\s+([a-f0-9]{6})(?:[:\s]+(.+))?$"
@@ -547,7 +547,7 @@ class TiaraOrchestrator:
         learned_fact_key: str | None = None
         acted_diadem: str | None = None
 
-        if channel == "api" and not is_question_or_command(cleaned):
+        if channel == "api" and not is_question_or_command(cleaned) and _EXPLICIT_TEACH_RE.match(cleaned):
             try:
                 router_raw = await self.llm.chat(
                     messages=[
