@@ -100,8 +100,10 @@ def _format_surface_context(surface_context: dict[str, Any] | None) -> str:
     if not lines:
         return ""
     return (
-        "[ACTIVE_SCREEN_CONTEXT — EPHEMERAL FOR THIS TURN ONLY. "
-        "NEVER SAVE AS A PERMANENT PERSONAL FACT UNLESS EXPLICITLY TOLD.]\n"
+        "[ACTIVE_SCREEN_CONTEXT — EPHEMERAL BROWSER VIEW ONLY. "
+        "You are Tiara speaking TO Tobi (never say 'I' for Tobi's profile or stats). "
+        "Posts shown below may be written by OTHER people in a feed — do NOT claim Tobi wrote or commented on them unless explicitly stated. "
+        "NEVER save this as a permanent personal fact.]\n"
         + "\n".join(lines)
         + "\n[/ACTIVE_SCREEN_CONTEXT]"
     )
