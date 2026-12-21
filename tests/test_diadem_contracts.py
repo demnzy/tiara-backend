@@ -807,7 +807,7 @@ def test_ephemeral_surface_context_injected_without_memory_poisoning(tmp_path: P
         assert "Application deadline is February 15." in user_msg
         assert last_call["role"] == "agent"
 
-        # Draft-reply mode routes to `tobi-voice` (`role="voice"`)
+        # Draft-reply mode stays on 7B `agent` with [STYLE] voice grounding (never 3B canned phrases)
         r_draft = client.post(
             "/v1/chat",
             json={
@@ -823,7 +823,8 @@ def test_ephemeral_surface_context_injected_without_memory_poisoning(tmp_path: P
             headers=headers,
         )
         assert r_draft.status_code == 200
-        assert fake_llm.calls[-1]["role"] == "voice"
+        assert fake_llm.calls[-1]["role"] == "agent"
+        assert "[STYLE:" in fake_llm.calls[-1]["messages"][-1]["content"]
 
         # Zero memory poisoning
         facts_after = client.get("/v1/memory/facts", headers=headers).json()
@@ -845,5 +846,15 @@ def test_ephemeral_surface_context_injected_without_memory_poisoning(tmp_path: P
         )
         assert r_quote.status_code == 200
         assert "Saved note" not in r_quote.text
-        assert fake_llm.calls[-1]["role"] == "voice"
+        assert fake_llm.calls[-1]["role"] == "agent"
+        assert "[STYLE:" in fake_llm.calls[-1]["messages"][-1]["content"]
         assert len(client.get("/v1/notes", headers=headers).json()) == len(notes_before)
+
+        # Short meta-question must NOT inject unrelated RAG facts into the user turn
+        r_meta = client.post(
+            "/v1/chat/stream",
+            json={"message": "what are you even saying?"},
+            headers=headers,
+        )
+        assert r_meta.status_code == 200
+        assert "[RETRIEVED_DETAILS]" not in fake_llm.calls[-1]["messages"][-1]["content"]

@@ -207,6 +207,9 @@ class MemoryService:
         q_emb = self.embedder.embed(query)
         q_toks = set(re.findall(r"[a-z0-9]{3,}", query.lower()))
 
+        using_dense = self.embedder._get_fastembed() is not None
+        min_score = 0.48 if using_dense else 0.18
+
         def _rank(rows, text_fn, k: int):
             scored = []
             for row in rows:
@@ -216,7 +219,7 @@ class MemoryService:
                 score = sim + 0.08 * kw_hits
                 scored.append((score, row))
             scored.sort(key=lambda x: x[0], reverse=True)
-            return [r for sc, r in scored[:k] if sc > 0.05]
+            return [r for sc, r in scored[:k] if sc >= min_score]
 
         facts = (await db.execute(select(Fact))).scalars().all()
         notes = (await db.execute(select(Note))).scalars().all()
@@ -231,15 +234,15 @@ class MemoryService:
             "episodes": _rank(episodes, lambda e: e.summary, top_k_episodes),
         }
 
-    async def build_static_dossier(self, db: AsyncSession, max_facts: int = 12) -> str:
-        """Deterministic, byte-identical `[CORE_DOSSIER]` for Ollama KV prefix caching."""
+    async def build_static_dossier(self, db: AsyncSession, max_facts: int = 6) -> str:
+        """Compact, deterministic `[CORE_DOSSIER]` (~220 tokens) for Ollama KV prefix caching."""
         rows = (
             await db.execute(select(Fact).order_by(Fact.topic_key.asc()))
         ).scalars().all()
         if not rows:
             return ""
         # Prioritize core identity/academic/epistemic facts first, sorted deterministically
-        priority_cats = ("identity", "education", "academics", "epistemic", "projects", "work", "personal")
+        priority_cats = ("identity", "education", "academics", "epistemic")
         ordered = sorted(
             rows,
             key=lambda f: (
@@ -247,17 +250,28 @@ class MemoryService:
                 f.topic_key,
             ),
         )[:max_facts]
-        lines = [f"[CORE_DOSSIER: {self.settings.owner_name}]"]
+        lines = [f"[CORE_DOSSIER: {self.settings.owner_name} — background reference only; mention only when relevant]"]
         for f in ordered:
-            lines.append(f"- {f.content}")
+            snippet = f.content.strip()
+            if len(snippet) > 165:
+                snippet = snippet[:162].rstrip() + "..."
+            lines.append(f"- {snippet}")
         return "\n".join(lines)
 
     async def build_dynamic_context(
         self, db: AsyncSession, query: str, contact_id: str | None = None
     ) -> str:
-        """Query-specific semantic details placed in the user turn so the system KV prefix stays cached."""
+        """Query-specific semantic details placed in the user turn (skipped on short meta-questions)."""
+        q_clean = (query or "").strip()
+        # Never inject random resume facts on greetings or conversational meta-questions
+        if not q_clean or re.match(
+            r"(?i)^(?:hi|hey|hello|yo|hmm+|huh|ok|okay|thanks|cool|nice|lol|bro|"
+            r"what\s+are\s+you\s+(?:even\s+)?saying|what\s+post\s+is\s+this|why\??|explain\??)\b",
+            q_clean,
+        ):
+            return ""
         hits = await self.semantic_search(
-            db, query=query, contact_id=contact_id, top_k_facts=3, top_k_notes=1, top_k_episodes=1
+            db, query=q_clean, contact_id=contact_id, top_k_facts=3, top_k_notes=1, top_k_episodes=1
         )
         blocks: list[str] = []
         if hits["facts"]:

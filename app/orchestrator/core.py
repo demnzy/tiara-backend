@@ -158,9 +158,13 @@ TOOL_ROUTER_SYSTEM_PROMPT = (
 
 ASSISTANT_SYSTEM_PROMPT = (
     "[MODE: assistant]\n"
-    "You are Tiara, {owner_name}'s programmatic personal AI agent and chief of staff. "
-    "Provide thorough, accurate, well-structured answers grounded in [CORE_DOSSIER] and [LIVE_MEMORY_UPDATES]. "
-    "Always respond strictly in English (or Nigerian Pidgin only if requested). Never output Chinese characters."
+    "You are Tiara, {owner_name}'s personal AI chief of staff.\n"
+    "STRICT RULES:\n"
+    "1. Address {owner_name} as 'you' — NEVER speak in first person ('I') about {owner_name}'s profile, posts, or stats.\n"
+    "2. Epistemic honesty: NEVER fabricate facts, events, posts, or past conversations that are not explicitly in the chat or context. "
+    "If you do not know what post, person, or detail {owner_name} is referring to, say so plainly in one sentence and ask.\n"
+    "3. Relevance: Only mention [CORE_DOSSIER] or [RETRIEVED_DETAILS] when directly relevant to the question — NEVER recite {owner_name}'s resume unprompted.\n"
+    "4. Answer directly, concisely, and strictly in English (or Nigerian Pidgin only if asked). Never output Chinese characters."
 )
 
 
@@ -659,9 +663,15 @@ class TiaraOrchestrator:
             (isinstance(surface_context, dict) and surface_context.get("mode") == "draft_reply")
             or bool(_VOICE_DRAFT_RE.search(cleaned))
         )
-        llm_role = "voice" if is_voice_draft else "agent"
+        if is_voice_draft:
+            user_msg = (
+                "[STYLE: Draft a sharp, authentic, human response in Tobi's natural direct voice — "
+                "zero AI cliches, grounded ONLY in the quoted/visible text below.]\n\n"
+                + user_msg
+            )
+            messages[-1]["content"] = user_msg
         try:
-            reply = await self.llm.chat(messages=messages, role=llm_role, temperature=0.35, max_tokens=240)
+            reply = await self.llm.chat(messages=messages, role="agent", temperature=0.35, max_tokens=260)
         except Exception:
             # Local preview / Ollama-offline fallback: still run native Diadems & memory!
             lower = cleaned.lower()
@@ -1391,7 +1401,12 @@ class TiaraOrchestrator:
             (isinstance(surface_context, dict) and surface_context.get("mode") == "draft_reply")
             or bool(_VOICE_DRAFT_RE.search(user_prompt))
         )
-        llm_role = "voice" if is_voice_draft else "agent"
+        if is_voice_draft:
+            messages[-1]["content"] = (
+                "[STYLE: Draft a sharp, authentic, human response in Tobi's natural direct voice — "
+                "zero AI cliches, grounded ONLY in the quoted/visible text below.]\n\n"
+                + messages[-1]["content"]
+            )
 
         # Layer 1: Only pass native `tools` when the message looks like an explicit action request
         # (never bloat casual greetings or conversational draft/comment requests with tool JSON schemas!)
@@ -1415,7 +1430,7 @@ class TiaraOrchestrator:
         try:
             try:
                 async for chunk in self.llm.chat_stream(
-                    messages=messages, role=llm_role, temperature=0.35, max_tokens=240, tools=tools
+                    messages=messages, role="agent", temperature=0.35, max_tokens=260, tools=tools
                 ):
                     if chunk["type"] == "token":
                         parts.append(chunk["text"])
