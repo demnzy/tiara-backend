@@ -420,6 +420,7 @@ async def upsert_fact_endpoint(
 @router.delete("/memory/facts/{key_or_id:path}")
 async def delete_fact_endpoint(
     key_or_id: str,
+    request: Request,
     _owner: str = Depends(require_owner),
     db: AsyncSession = Depends(get_db),
 ):
@@ -428,6 +429,7 @@ async def delete_fact_endpoint(
     ).scalar_one_or_none()
     if row is None:
         raise HTTPException(status_code=404, detail=f"Fact {key_or_id!r} not found.")
+    await request.app.state.memory.hippo.remove_source(db, f"fact:{row.topic_key}")
     await db.delete(row)
     await db.commit()
     return {"deleted": True, "topic_key": row.topic_key}
@@ -441,6 +443,16 @@ async def clear_episodes_endpoint(
     res = await db.execute(delete(Episode))
     await db.commit()
     return {"deleted_episodes": res.rowcount or 0}
+
+
+@router.post("/memory/sleep-compute")
+async def trigger_sleep_compute_endpoint(
+    request: Request,
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    """Run an on-demand Sleep-Time Compute pass (HippoRAG 2 backfill + `[SLEEP_INSIGHTS]` synthesis)."""
+    return await request.app.state.memory.run_sleep_time_compute(db=db, llm=request.app.state.llm)
 
 
 @router.get("/health/llm")

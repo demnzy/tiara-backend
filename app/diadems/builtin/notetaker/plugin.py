@@ -119,6 +119,10 @@ class NotetakerDiadem(BaseDiadem):
                 embedding=emb,
             )
             ctx.db.add(note)
+            await ctx.db.flush()
+            await ctx.memory.hippo.index_item(
+                ctx.db, f"note:{note.id}", note.title, note.markdown_body, ctx.memory.embedder
+            )
             await ctx.db.commit()
             await ctx.db.refresh(note)
             return ToolResult(
@@ -139,6 +143,9 @@ class NotetakerDiadem(BaseDiadem):
             if isinstance(args.get("tags"), list):
                 note.tags = [str(t).strip().lower() for t in args["tags"] if str(t).strip()]
             note.embedding = ctx.memory.embedder.embed(f"{note.title} {' '.join(note.tags or [])} {note.markdown_body}")
+            await ctx.memory.hippo.index_item(
+                ctx.db, f"note:{note.id}", note.title, note.markdown_body, ctx.memory.embedder
+            )
             await ctx.db.commit()
             await ctx.db.refresh(note)
             return ToolResult(
@@ -159,6 +166,9 @@ class NotetakerDiadem(BaseDiadem):
                 return ToolResult(ok=False, error=f"Note {nid!r} not found.")
             note.markdown_body = f"{note.markdown_body.rstrip()}\n\n{content}"
             note.embedding = ctx.memory.embedder.embed(f"{note.title} {' '.join(note.tags or [])} {note.markdown_body}")
+            await ctx.memory.hippo.index_item(
+                ctx.db, f"note:{note.id}", note.title, note.markdown_body, ctx.memory.embedder
+            )
             await ctx.db.commit()
             await ctx.db.refresh(note)
             return ToolResult(
@@ -251,6 +261,7 @@ class NotetakerDiadem(BaseDiadem):
         if tool_name == "delete_note":
             note_id = str(args.get("note_id", ""))
             await ctx.db.execute(delete(Note).where(Note.id == note_id))
+            await ctx.memory.hippo.remove_source(ctx.db, f"note:{note_id}")
             await ctx.db.commit()
             return ToolResult(ok=True, data={"deleted_id": note_id}, summary=f"Deleted note `{note_id}`.")
 

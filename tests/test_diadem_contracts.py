@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi.testclient import TestClient
+import pytest
 
 from app.config import Settings
 from app.db.session import reset_db_engine
@@ -39,8 +40,10 @@ class ContractFakeLLM:
         temperature: float = 0.35,
         max_tokens: int = 240,
         json_mode: bool = False,
+        think: bool = False,
+        allow_teacher: bool = False,
     ) -> str:
-        self.calls.append({"messages": messages, "role": role, "json_mode": json_mode})
+        self.calls.append({"messages": messages, "role": role, "json_mode": json_mode, "think": think, "allow_teacher": allow_teacher})
         if json_mode and self.next_json is not None:
             out = self.next_json
             self.next_json = None
@@ -56,6 +59,8 @@ class ContractFakeLLM:
         temperature: float = 0.35,
         max_tokens: int = 240,
         tools: list[dict[str, Any]] | None = None,
+        think: bool = False,
+        allow_teacher: bool = False,
     ):
         yield {"type": "token", "text": "Clean streamed reply."}
 
@@ -858,3 +863,164 @@ def test_ephemeral_surface_context_injected_without_memory_poisoning(tmp_path: P
         )
         assert r_meta.status_code == 200
         assert "[RETRIEVED_DETAILS]" not in fake_llm.calls[-1]["messages"][-1]["content"]
+
+
+def test_thinking_stripper_grounding_critic_and_qwen3_tags() -> None:
+    """Verify `<think>...</think>` extraction, Qwen3 tag injection without mutation, and grounding critic."""
+    from app.llm.client import _with_qwen3_mode_tag, strip_thinking_blocks
+    from app.orchestrator.core import _sanitize_and_ground_reply
+
+    clean, thought = strip_thinking_blocks("<think>step 1: check context</think>\nFinal concise answer.")
+    assert clean == "Final concise answer."
+    assert "step 1" in thought
+
+    # Truncated unclosed `<think>` never leaks raw monologue
+    clean_trunc, thought_trunc = strip_thinking_blocks("Safe prefix.<think>unfinished reasoning")
+    assert clean_trunc == "Safe prefix."
+    assert "unfinished reasoning" in thought_trunc
+
+    # Shallow-copy tag injection leaves original messages untouched
+    orig = [{"role": "user", "content": "Compare options"}]
+    tagged = _with_qwen3_mode_tag(orig, "qwen3:8b", think=True, force_tags=False)
+    assert orig[0]["content"] == "Compare options"
+    assert tagged[0]["content"].endswith("/think")
+    tagged_fast = _with_qwen3_mode_tag(orig, "qwen3:8b", think=False, force_tags=False)
+    assert tagged_fast[0]["content"].endswith("/no_think")
+
+    # Deterministic grounding critic strips leaked tags & fixes 1st-person bio bleed
+    raw = "[CORE_DOSSIER: Tobi]\nOn LinkedIn, I'm currently at 531 profile views. Also my CGPA is 4.96."
+    sanitized = _sanitize_and_ground_reply(raw)
+    assert "[CORE_DOSSIER" not in sanitized
+    assert "you're currently at 531 profile views" in sanitized.lower()
+    assert "your cgpa is 4.96" in sanitized.lower()
+
+
+@pytest.mark.asyncio
+async def test_streaming_think_state_machine_across_split_chunks() -> None:
+    """Verify `DualModelClient._stream_once` emits `thinking` vs `token` cleanly even when `<think>` splits chunks."""
+    import httpx
+    from app.llm.client import DualModelClient
+
+    sse_lines = [
+        'data: {"choices":[{"delta":{"content":"<thi"}}]}',
+        'data: {"choices":[{"delta":{"content":"nk>internal step"}}]}',
+        'data: {"choices":[{"delta":{"content":"</th"}}]}',
+        'data: {"choices":[{"delta":{"content":"ink>Hello Tobi!"}}]}',
+        "data: [DONE]",
+    ]
+
+    class _FakeResp:
+        def raise_for_status(self):
+            return None
+
+        async def aiter_lines(self):
+            for ln in sse_lines:
+                yield ln
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def stream(self, *args, **kwargs):
+            return _FakeResp()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    orig_client = httpx.AsyncClient
+    httpx.AsyncClient = _FakeAsyncClient  # type: ignore[assignment]
+    try:
+        client = DualModelClient()
+        events = [ev async for ev in client._stream_once("http://fake/v1/chat/completions", {}, {})]
+    finally:
+        httpx.AsyncClient = orig_client  # type: ignore[assignment]
+
+    thought_text = "".join(e["text"] for e in events if e["type"] == "thinking")
+    visible_text = "".join(e["text"] for e in events if e["type"] == "token")
+    assert "internal step" in thought_text
+    assert visible_text == "Hello Tobi!"
+    assert "<think>" not in visible_text and "</think>" not in visible_text
+
+
+def test_hipporag_multihop_deletion_and_sleep_compute(tmp_path: Path) -> None:
+    """Verify HippoRAG 2-hop PPR recall, clean edge deletion, and Sleep-Time Compute `[SLEEP_INSIGHTS]`."""
+    import asyncio
+    from sqlalchemy import select
+    from app.db.models import KnowledgeEdge
+    from app.db.session import get_session_factory
+
+    app, _, _ = _make_app(tmp_path)
+    with TestClient(app) as client:
+        headers = _auth(client)
+
+        # Fact connects Dr. Bala <-> TerraSense
+        r_fact = client.post(
+            "/v1/memory/facts",
+            json={
+                "topic_key": "projects.terrasense_advisor",
+                "category": "projects",
+                "content": "Dr. Bala supervises the TerraSense project.",
+            },
+            headers=headers,
+        )
+        assert r_fact.status_code == 200
+
+        # Note connects TerraSense <-> INA128 (never mentions Dr. Bala!)
+        r_note = client.post(
+            "/v1/notes",
+            json={
+                "title": "TerraSense Analog Notes",
+                "markdown_body": "TerraSense uses an INA128 instrumentation amplifier for soil signals.",
+                "tags": ["hardware"],
+            },
+            headers=headers,
+        )
+        assert r_note.status_code == 200
+        note_id = r_note.json()["result"]["data"]["id"]
+
+        # 2-hop PPR query mentioning ONLY Dr. Bala should surface the INA128 TerraSense note!
+        r_search = client.get("/v1/notes?q=Which%20amplifier%20should%20I%20prepare%20for%20Dr.%20Bala?", headers=headers)
+        assert r_search.status_code == 200
+        hits = r_search.json()
+        assert any(h["id"] == note_id for h in hits), f"Expected 2-hop TerraSense note in {hits}"
+
+        # Trigger Sleep-Time Compute endpoint
+        r_sleep = client.post("/v1/memory/sleep-compute", headers=headers)
+        assert r_sleep.status_code == 200
+        sleep_data = r_sleep.json()
+        assert sleep_data["edges_indexed"] >= 2
+        assert sleep_data["insight"]
+
+        # Priority/focus query should inject `[SLEEP_INSIGHTS]`
+        async def _check_dyn_and_edges():
+            async with get_session_factory()() as db:
+                dyn = await app.state.memory.build_dynamic_context(db, query="What should my priority focus be today?")
+                assert "[SLEEP_INSIGHTS]" in dyn
+                edges_before = (
+                    await db.execute(select(KnowledgeEdge).where(KnowledgeEdge.source_ref == f"note:{note_id}"))
+                ).scalars().all()
+                assert len(edges_before) >= 1
+
+        asyncio.run(_check_dyn_and_edges())
+
+        # Deleting the Fact removes its KnowledgeEdge rows (zero ghost recall)
+        r_del_fact = client.delete("/v1/memory/facts/projects.terrasense_advisor", headers=headers)
+        assert r_del_fact.status_code == 200
+
+        async def _check_deleted_edges():
+            async with get_session_factory()() as db:
+                left = (
+                    await db.execute(select(KnowledgeEdge).where(KnowledgeEdge.source_ref == "fact:projects.terrasense_advisor"))
+                ).scalars().all()
+                assert len(left) == 0
+
+        asyncio.run(_check_deleted_edges())

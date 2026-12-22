@@ -118,6 +118,12 @@ async def run_signal_sniper_checks(ctx: dict) -> int:
         return len(changed)
 
 
+async def run_sleep_time_consolidation(ctx: dict) -> dict:
+    """Periodic Sleep-Time Compute pass: refresh HippoRAG 2 graph & `[SLEEP_INSIGHTS]`."""
+    async with get_session_factory()() as db:
+        return await ctx["memory"].run_sleep_time_compute(db=db, llm=ctx["llm"])
+
+
 async def startup(ctx: dict) -> None:
     await init_db()
     settings = get_settings()
@@ -129,12 +135,19 @@ async def startup(ctx: dict) -> None:
 
 
 class WorkerSettings:
-    functions = [send_due_task_reminders, run_daily_briefing, nightly_memory_consolidation, run_signal_sniper_checks]
+    functions = [
+        send_due_task_reminders,
+        run_daily_briefing,
+        nightly_memory_consolidation,
+        run_signal_sniper_checks,
+        run_sleep_time_consolidation,
+    ]
     cron_jobs = [
         cron(send_due_task_reminders, minute={0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55}),
         cron(run_daily_briefing, hour={6}, minute={30}),  # 07:30 Africa/Lagos (WAT = UTC+1)
         cron(nightly_memory_consolidation, hour={2}, minute={0}),
         cron(run_signal_sniper_checks, hour={0, 6, 12, 18}, minute={10}),
+        cron(run_sleep_time_consolidation, hour={1, 5, 9, 13, 17, 21}, minute={20}),
     ]
     on_startup = startup
     redis_settings = RedisSettings.from_dsn(get_settings().redis_url)

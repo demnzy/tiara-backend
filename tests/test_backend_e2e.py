@@ -36,6 +36,8 @@ class FakeDualModelClient(DualModelClient):
         temperature: float = 0.35,
         max_tokens: int = 512,
         json_mode: bool = False,
+        think: bool = False,
+        allow_teacher: bool = False,
     ) -> str:
         user_msg = messages[-1]["content"]
         self.calls.append((role, user_msg))
@@ -408,7 +410,15 @@ def test_react_sse_tool_calling_stream_and_ui_card(tmp_path: Path) -> None:
     # Stub native Ollama ReAct stream: Turn 1 emits a tool_call, Turn 2 streams grounded tokens
     call_count = {"n": 0}
 
-    async def fake_stream(messages, role="agent", temperature=0.35, max_tokens=240, tools=None):
+    async def fake_stream(
+        messages,
+        role="agent",
+        temperature=0.35,
+        max_tokens=240,
+        tools=None,
+        think=False,
+        allow_teacher=False,
+    ):
         call_count["n"] += 1
         if call_count["n"] == 1:
             assert tools and any("tasks_calendar" in t["function"]["name"] for t in tools)

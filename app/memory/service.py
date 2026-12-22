@@ -13,7 +13,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
-from app.db.models import Contact, Episode, Fact, Note
+from app.db.models import Contact, Episode, Fact, Note, SleepInsight, Task
+from app.memory.hipporag import HippoGraphService
+
+_SLEEP_INTENT_RE = re.compile(
+    r"(?i)\b(priorit|focus|status|deadlines?|upcoming|working\s+on|today|this\s+week|overview|catch\s+me\s+up)\b"
+)
 
 _QUESTION_OR_COMMAND_RE = re.compile(
     r"(?i)^(?:tiara[,:\s]+)?(?:who|what|when|where|why|how|which|can\s+you|could\s+you|would\s+you|"
@@ -110,6 +115,7 @@ class MemoryService:
             model_name=self.settings.embedding_model_name,
             dim=self.settings.embedding_dim,
         )
+        self.hippo = HippoGraphService()
 
     async def upsert_fact(
         self,
@@ -144,6 +150,7 @@ class MemoryService:
             existing.previous_versions = history[-5:]
             existing.source = source
             existing.updated_at = now
+            await self.hippo.index_item(db, f"fact:{existing.topic_key}", existing.topic_key, cleaned, self.embedder)
             await db.commit()
             await db.refresh(existing)
             return existing
@@ -158,6 +165,7 @@ class MemoryService:
             updated_at=now,
         )
         db.add(fact)
+        await self.hippo.index_item(db, f"fact:{topic_key}", topic_key, cleaned, self.embedder)
         await db.commit()
         await db.refresh(fact)
         return fact
@@ -209,14 +217,16 @@ class MemoryService:
 
         using_dense = self.embedder._get_fastembed() is not None
         min_score = 0.48 if using_dense else 0.18
+        ppr_sources = await self.hippo.personalized_pagerank_sources(db, query, self.embedder)
 
-        def _rank(rows, text_fn, k: int):
+        def _rank(rows, text_fn, k: int, ref_fn=None):
             scored = []
             for row in rows:
                 txt = text_fn(row)
                 sim = cosine_similarity(q_emb, getattr(row, "embedding", None))
                 kw_hits = sum(1 for t in q_toks if t in txt.lower())
-                score = sim + 0.08 * kw_hits
+                ppr_boost = 0.40 * ppr_sources.get(ref_fn(row), 0.0) if (ref_fn and ppr_sources) else 0.0
+                score = sim + 0.08 * kw_hits + ppr_boost
                 scored.append((score, row))
             scored.sort(key=lambda x: x[0], reverse=True)
             return [r for sc, r in scored[:k] if sc >= min_score]
@@ -229,8 +239,8 @@ class MemoryService:
         episodes = (await db.execute(ep_stmt)).scalars().all()
 
         return {
-            "facts": _rank(facts, lambda f: f"{f.topic_key} {f.content}", top_k_facts),
-            "notes": _rank(notes, lambda n: f"{n.title} {n.markdown_body}", top_k_notes),
+            "facts": _rank(facts, lambda f: f"{f.topic_key} {f.content}", top_k_facts, ref_fn=lambda f: f"fact:{f.topic_key}"),
+            "notes": _rank(notes, lambda n: f"{n.title} {n.markdown_body}", top_k_notes, ref_fn=lambda n: f"note:{n.id}"),
             "episodes": _rank(episodes, lambda e: e.summary, top_k_episodes),
         }
 
@@ -274,6 +284,17 @@ class MemoryService:
             db, query=q_clean, contact_id=contact_id, top_k_facts=3, top_k_notes=1, top_k_episodes=1
         )
         blocks: list[str] = []
+        if _SLEEP_INTENT_RE.search(q_clean):
+            insight = (
+                await db.execute(
+                    select(SleepInsight)
+                    .where(SleepInsight.insight_type == "executive_state", SleepInsight.active.is_(True))
+                    .order_by(SleepInsight.created_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if insight and insight.content.strip():
+                blocks.append(f"[SLEEP_INSIGHTS]\n{insight.content.strip()}")
         if hits["facts"]:
             lines = ["[RETRIEVED_DETAILS]"]
             for f in hits["facts"]:
@@ -298,3 +319,135 @@ class MemoryService:
         static_part = await self.build_static_dossier(db)
         dynamic_part = await self.build_dynamic_context(db, query=query, contact_id=contact_id)
         return "\n".join(p for p in (static_part, dynamic_part) if p)
+
+    async def run_sleep_time_compute(self, db: AsyncSession, llm=None) -> dict:
+        """Offline Sleep-Time Compute pass:
+        1. Re-indexes HippoRAG 2 knowledge graph across Facts, Notes, and pending Tasks.
+        2. Optionally extracts LLM OpenIE triples on recent items.
+        3. Synthesizes a compact `<160`-word `[SLEEP_INSIGHTS]` executive state brief.
+        """
+        facts = (await db.execute(select(Fact).order_by(Fact.updated_at.desc()))).scalars().all()
+        notes = (await db.execute(select(Note).order_by(Note.created_at.desc()).limit(25))).scalars().all()
+        tasks = (await db.execute(select(Task).where(Task.status == "pending").order_by(Task.due_at.asc()).limit(20))).scalars().all()
+
+        edges_indexed = 0
+        # Backfill HippoRAG graph deterministically across all items
+        for f in facts:
+            edges_indexed += await self.hippo.index_item(db, f"fact:{f.topic_key}", f.topic_key, f.content, self.embedder)
+        for n in notes:
+            extra_triples: list[tuple[str, str, str]] = []
+            edges_indexed += await self.hippo.index_item(db, f"note:{n.id}", n.title, n.markdown_body, self.embedder, extra_triples=extra_triples)
+        for t in tasks:
+            edges_indexed += await self.hippo.index_item(db, f"task:{t.id}", t.title, f"{t.title} {t.notes or ''}", self.embedder)
+
+        # Optional LLM OpenIE triple enrichment on up to 3 recent notes (best-effort)
+        openie_added = 0
+        if llm is not None:
+            for n in notes[:3]:
+                try:
+                    raw = await llm.chat(
+                        messages=[
+                            {
+                                "role": "system",
+                                "content": (
+                                    "Extract up to 4 factual entity-relation triples from the note. "
+                                    'Output ONLY JSON: {"triples": [["EntityA", "relation", "EntityB"]]}'
+                                ),
+                            },
+                            {"role": "user", "content": f"Title: {n.title}\n{n.markdown_body[:1000]}"},
+                        ],
+                        role="agent",
+                        temperature=0.1,
+                        max_tokens=180,
+                        json_mode=True,
+                        think=False,
+                    )
+                    parsed = json.loads(raw)
+                    triples = [
+                        (str(t[0]), str(t[1]), str(t[2]))
+                        for t in (parsed.get("triples") or [])
+                        if isinstance(t, list) and len(t) == 3
+                    ]
+                    if triples:
+                        await self.hippo.index_item(db, f"note:{n.id}", n.title, n.markdown_body, self.embedder, extra_triples=triples)
+                        openie_added += len(triples)
+                except Exception:
+                    continue
+
+        # Synthesize compact executive state brief (`[SLEEP_INSIGHTS]`)
+        task_lines = [f"- [{t.priority.upper()}] {t.title}" + (f" (due {t.due_at.strftime('%Y-%m-%d')})" if t.due_at else "") for t in tasks[:8]]
+        note_lines = [f"- {n.title}" for n in notes[:6]]
+        fact_lines = [f"- {f.content[:140]}" for f in facts[:6]]
+
+        context_digest = (
+            "Pending Tasks:\n" + ("\n".join(task_lines) or "- None")
+            + "\n\nRecent Notes:\n" + ("\n".join(note_lines) or "- None")
+            + "\n\nCore Facts:\n" + ("\n".join(fact_lines) or "- None")
+        )
+
+        insight_text = ""
+        if llm is not None:
+            try:
+                insight_text = await llm.chat(
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": (
+                                "You are Tiara's Sleep-Time Compute module. Synthesize the owner's current operational state "
+                                "in under 140 words as crisp bullet points: top priorities, potential deadline collisions, "
+                                "and links between open tasks and notes. Address Tobi as 'you'. Report ONLY provided facts."
+                            ),
+                        },
+                        {"role": "user", "content": context_digest[:3000]},
+                    ],
+                    role="agent",
+                    temperature=0.2,
+                    max_tokens=220,
+                    think=True,
+                )
+            except Exception:
+                insight_text = ""
+
+        if not insight_text.strip():
+            top_tasks = ", ".join(t.title for t in tasks[:3]) or "no pending tasks"
+            top_notes = ", ".join(n.title for n in notes[:3]) or "no recent notes"
+            insight_text = (
+                f"- Open tasks ({len(tasks)}): {top_tasks}.\n"
+                f"- Recent Vault notes ({len(notes)}): {top_notes}.\n"
+                f"- Indexed graph connections: {edges_indexed} associative edges across {len(facts)} core facts."
+            )
+
+        # Deactivate prior executive_state insights and persist the fresh one
+        prev_rows = (
+            await db.execute(
+                select(SleepInsight).where(SleepInsight.insight_type == "executive_state", SleepInsight.active.is_(True))
+            )
+        ).scalars().all()
+        for prev in prev_rows:
+            prev.active = False
+
+        new_insight = SleepInsight(
+            insight_type="executive_state",
+            content=insight_text.strip(),
+            metadata_json={
+                "facts_indexed": len(facts),
+                "notes_indexed": len(notes),
+                "tasks_indexed": len(tasks),
+                "edges_indexed": edges_indexed,
+                "openie_triples_added": openie_added,
+            },
+            active=True,
+        )
+        db.add(new_insight)
+        await db.commit()
+        await db.refresh(new_insight)
+
+        return {
+            "id": new_insight.id,
+            "insight": new_insight.content,
+            "facts_indexed": len(facts),
+            "notes_indexed": len(notes),
+            "tasks_indexed": len(tasks),
+            "edges_indexed": edges_indexed,
+            "openie_triples_added": openie_added,
+        }

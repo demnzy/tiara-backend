@@ -77,6 +77,29 @@ _UI_WORKSPACES: dict[str, str] = {
 }
 
 
+_SYSTEM2_RE = re.compile(
+    r"(?i)\b(compare|analyze|critique|trade-?offs?|architecture|strategy|multi-step|why\s+did|how\s+should\s+i)\b"
+)
+_LEAKED_TAG_RE = re.compile(
+    r"\[/?(?:CORE_DOSSIER[^\]]*|RETRIEVED_DETAILS|RELEVANT_NOTES|RECENT_EPISODES|ACTIVE_SCREEN_CONTEXT[^\]]*|STYLE:[^\]]*|SLEEP_INSIGHTS)\]\s*",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_and_ground_reply(reply: str) -> str:
+    """Deterministic grounding critic: strip leaked internal tags and fix obvious 1st-person owner bio bleed."""
+    if not reply:
+        return reply
+    out = _LEAKED_TAG_RE.sub("", reply).strip()
+    out = re.sub(r"(?i)\bOn LinkedIn,\s*I(?:'m| am)\s+currently\s+at\b", "On LinkedIn, you're currently at", out)
+    out = re.sub(r"(?i)\bmy CGPA is\s+(4\.96\b)", r"your CGPA is \1", out)
+    out = re.sub(r"(?i)\bI am a 500-level\b", "You are a 500-level", out)
+    out = re.sub(r"(?i)\bI founded BuildHub\b", "You founded BuildHub", out)
+    out = re.sub(r"(?i)\bI built ARES-MAP\b", "You built ARES-MAP", out)
+    out = re.sub(r"(?i)\bI am currently building Project Tiara\b", "You are currently building Project Tiara", out)
+    return out.strip()
+
+
 def _format_surface_context(surface_context: dict[str, Any] | None) -> str:
     """Format ephemeral browser/overlay screen context for a single turn only (never persisted to memory)."""
     if not surface_context or not isinstance(surface_context, dict):
@@ -670,8 +693,16 @@ class TiaraOrchestrator:
                 + user_msg
             )
             messages[-1]["content"] = user_msg
+        is_system2 = bool(_SYSTEM2_RE.search(cleaned))
         try:
-            reply = await self.llm.chat(messages=messages, role="agent", temperature=0.35, max_tokens=260)
+            reply = await self.llm.chat(
+                messages=messages,
+                role="agent",
+                temperature=0.35,
+                max_tokens=260,
+                think=is_system2,
+                allow_teacher=is_system2,
+            )
         except Exception:
             # Local preview / Ollama-offline fallback: still run native Diadems & memory!
             lower = cleaned.lower()
@@ -715,6 +746,7 @@ class TiaraOrchestrator:
                     "full conversational replies will activate once your v4 GGUF is loaded into Ollama."
                 )
 
+        reply = _sanitize_and_ground_reply(reply)
         db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=reply))
         await db.commit()
 
@@ -723,7 +755,7 @@ class TiaraOrchestrator:
             diadem_action = {
                 "diadem": acted_diadem,
                 "title": _UI_WORKSPACES[acted_diadem],
-                "summary": reply.splitlines()[0][:90],
+                "summary": reply.splitlines()[0][:90] if reply else "",
                 "workspace_id": acted_diadem,
             }
 
@@ -1426,13 +1458,25 @@ class TiaraOrchestrator:
         last_ui_card: dict[str, Any] | None = None
         last_diadem_action: dict[str, Any] | None = None
         last_approval_card: dict[str, Any] | None = None
+        is_system2 = bool(_SYSTEM2_RE.search(user_prompt))
+        emitted_thinking_status = False
 
         try:
             try:
                 async for chunk in self.llm.chat_stream(
-                    messages=messages, role="agent", temperature=0.35, max_tokens=260, tools=tools
+                    messages=messages,
+                    role="agent",
+                    temperature=0.35,
+                    max_tokens=260,
+                    tools=tools,
+                    think=is_system2,
+                    allow_teacher=is_system2,
                 ):
-                    if chunk["type"] == "token":
+                    if chunk["type"] == "thinking":
+                        if not emitted_thinking_status:
+                            emitted_thinking_status = True
+                            yield f"data: {json.dumps({'type': 'status', 'text': 'Reasoning deeply…'}, ensure_ascii=False)}\n\n"
+                    elif chunk["type"] == "token":
                         parts.append(chunk["text"])
                         yield f"data: {json.dumps({'type': 'token', 'text': chunk['text']}, ensure_ascii=False)}\n\n"
                     elif chunk["type"] == "tool_calls":
@@ -1442,9 +1486,19 @@ class TiaraOrchestrator:
                 if tools:
                     parts.clear()
                     async for chunk in self.llm.chat_stream(
-                        messages=messages, role="agent", temperature=0.35, max_tokens=240, tools=None
+                        messages=messages,
+                        role="agent",
+                        temperature=0.35,
+                        max_tokens=240,
+                        tools=None,
+                        think=is_system2,
+                        allow_teacher=is_system2,
                     ):
-                        if chunk["type"] == "token":
+                        if chunk["type"] == "thinking":
+                            if not emitted_thinking_status:
+                                emitted_thinking_status = True
+                                yield f"data: {json.dumps({'type': 'status', 'text': 'Reasoning deeply…'}, ensure_ascii=False)}\n\n"
+                        elif chunk["type"] == "token":
                             parts.append(chunk["text"])
                             yield f"data: {json.dumps({'type': 'token', 'text': chunk['text']}, ensure_ascii=False)}\n\n"
                 else:
@@ -1536,7 +1590,7 @@ class TiaraOrchestrator:
                         parts.append(chunk["text"])
                         yield f"data: {json.dumps({'type': 'token', 'text': chunk['text']}, ensure_ascii=False)}\n\n"
 
-            reply = "".join(parts).strip()
+            reply = _sanitize_and_ground_reply("".join(parts).strip())
         except Exception:
             fallback = await self.handle_owner_message(db=db, text=cleaned, channel=channel, history=history)
             yield f"data: {json.dumps({'type': 'done', **fallback}, ensure_ascii=False)}\n\n"
@@ -1637,7 +1691,15 @@ class TiaraOrchestrator:
         ready_for_plan = round_num >= 2
         plan_prompt = f"/plan {prompt}"
         try:
-            raw = await self.llm.chat(messages=msgs, role="agent", temperature=0.25, max_tokens=280, json_mode=True)
+            raw = await self.llm.chat(
+                messages=msgs,
+                role="agent",
+                temperature=0.25,
+                max_tokens=280,
+                json_mode=True,
+                think=True,
+                allow_teacher=True,
+            )
             parsed = json.loads(raw)
             if isinstance(parsed, dict):
                 if parsed.get("question"):
@@ -1721,7 +1783,15 @@ class TiaraOrchestrator:
         overview = ""
         steps: list[dict[str, Any]] = []
         try:
-            raw = await self.llm.chat(messages=msgs, role="agent", temperature=0.22, max_tokens=480, json_mode=True)
+            raw = await self.llm.chat(
+                messages=msgs,
+                role="agent",
+                temperature=0.22,
+                max_tokens=480,
+                json_mode=True,
+                think=True,
+                allow_teacher=True,
+            )
             parsed: dict[str, Any] | None = None
             try:
                 parsed = json.loads(raw)

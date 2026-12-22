@@ -37,6 +37,14 @@ class Settings(BaseSettings):
     agent_model_name: str = "tiara-agent"
     llm_timeout_seconds: float = 180.0
 
+    # Adaptive System-1/System-2 Hybrid Thinking & Optional Teacher Cascade
+    enable_hybrid_thinking: bool = True
+    qwen3_control_tags: bool = False
+    teacher_base_url: str = ""
+    teacher_api_key: str = ""
+    teacher_model_name: str = ""
+    teacher_cascade_mode: str = "off"  # off | hard_only
+
     # Local Embeddings & Lazy STT (16GB m7i.xlarge comfortably runs Whisper `small` int8 ~280MB)
     embedding_model_name: str = "BAAI/bge-small-en-v1.5"
     embedding_dim: int = 384

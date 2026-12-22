@@ -218,3 +218,43 @@ class MessageLog(Base):
     content: Mapped[str] = mapped_column(Text)
     consolidated: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class KnowledgeNode(Base):
+    """HippoRAG 2 entity node indexed from Facts, Notes, Tasks, and OpenIE Sleep-Time extraction."""
+
+    __tablename__ = "knowledge_nodes"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    entity_key: Mapped[str] = mapped_column(String(160), unique=True, index=True)
+    display_name: Mapped[str] = mapped_column(String(180))
+    entity_type: Mapped[str] = mapped_column(String(48), default="entity")
+    embedding: Mapped[list[float] | None] = mapped_column(EmbeddingVector(384), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class KnowledgeEdge(Base):
+    """HippoRAG 2 associative edge linking entities back to their originating `source_ref`."""
+
+    __tablename__ = "knowledge_edges"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    src_key: Mapped[str] = mapped_column(String(160), index=True)
+    relation: Mapped[str] = mapped_column(String(120), default="associated_with")
+    dst_key: Mapped[str] = mapped_column(String(160), index=True)
+    weight: Mapped[float] = mapped_column(Float, default=1.0)
+    source_ref: Mapped[str] = mapped_column(String(160), index=True)  # fact:<key> | note:<id> | task:<id>
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class SleepInsight(Base):
+    """Sleep-Time Compute pre-reasoned executive state block ready for 0ms query-time injection."""
+
+    __tablename__ = "sleep_insights"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    insight_type: Mapped[str] = mapped_column(String(48), default="executive_state", index=True)
+    content: Mapped[str] = mapped_column(Text)
+    metadata_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
