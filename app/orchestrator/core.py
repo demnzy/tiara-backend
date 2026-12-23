@@ -28,10 +28,10 @@ _EMAIL_ADDR_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _RETRY_RE = re.compile(r"(?i)^(?:try\s+again|retry|redo|do\s+(?:it|that)\s+again|send\s+(?:it|that)\s+again)[.!?]*$")
 _LIVE_WEB_RE = re.compile(
-    r"(?i)\b(latest|today|right\s+now|currently|current|exchange\s+rate|naira\s+to\s+dollar|"
-    r"dollar\s+to\s+naira|usd\s+to\s+ngn|ngn\s+to\s+usd|who\s+won|news\s+about|recent\s+news|"
-    r"weather\s+in|price\s+of|stock\s+price|search\s+(?:the\s+web|online|google)|"
-    r"look\s+up\s+online|web\s+search|research\s+online)\b"
+    r"(?i)\b(latest\s+news|breaking\s+news|exchange\s+rate|naira\s+to\s+dollar|"
+    r"dollar\s+to\s+naira|usd\s+to\s+ngn|ngn\s+to\s+usd|who\s+won\b|news\s+about|recent\s+news|"
+    r"weather\s+in\b|current\s+weather|current\s+price|price\s+of\b|stock\s+price|"
+    r"search\s+(?:the\s+web|online|google)|look\s+up\s+online|web\s+search|research\s+online)\b"
 )
 _CONVERSATIONAL_DRAFT_RE = re.compile(
     r"(?i)\b(in\s+my\s+voice|draft\s+(?:a\s+)?(?:short\s+|quick\s+|brief\s+)?(?:comment|reply|response|post|tweet|caption|bio|message)|"
@@ -217,12 +217,102 @@ class TiaraOrchestrator:
                 return resolved, stripped
         return active_diadem, text
 
+    @staticmethod
+    def _is_active_followup_continuation(cleaned: str, history: list[dict[str, str]] | None) -> bool:
+        """Detect when the user is typing a free-form natural-language answer during an active `/followup` interview."""
+        if not history or len(history) < 2 or cleaned.startswith("/"):
+            return False
+        fu_re = re.compile(r"(?i)^/(?:followup|follow_up)\b")
+        plan_done_re = re.compile(r"(?i)(?:Drafted a \*\*\d+-step plan\*\*|^/(?:plan|briefing|dump|notes?|tasks?|email|calendar|whatsapp|sniper|search)\b)")
+        saw_followup_root = False
+        for msg in reversed(history):
+            role = msg.get("role", "")
+            content = str(msg.get("content", "")).strip()
+            if not content:
+                continue
+            if plan_done_re.search(content):
+                return False
+            if role == "user" and fu_re.match(content):
+                saw_followup_root = True
+                break
+        if not saw_followup_root:
+            return False
+        last_assistant = next(
+            (str(m.get("content", "")).strip() for m in reversed(history) if m.get("role") == "assistant" and str(m.get("content", "")).strip()),
+            "",
+        )
+        return "?" in last_assistant and "Drafted a **" not in last_assistant
+
+    def _extract_followup_session(
+        self,
+        cleaned: str,
+        extracted_prompt: str | None,
+        history: list[dict[str, str]] | None,
+    ) -> tuple[str, list[tuple[str, str]]]:
+        """Reconstruct `(original_goal, [(question, answer), ...])` across any number of follow-up turns,
+        supporting both quick-option chips (`Selected: ...`) and free-text typed answers."""
+        fu_prefix_re = re.compile(r"(?i)^/(?:followup|follow_up)\b\s*")
+        ans_prefix_re = re.compile(r"(?i)^(?:selected|answer)\s*:\s*")
+        raw_body = (extracted_prompt if extracted_prompt is not None else fu_prefix_re.sub("", cleaned)).strip()
+        explicit_fu = bool(fu_prefix_re.match(cleaned))
+        is_explicit_answer = bool(ans_prefix_re.match(raw_body))
+
+        # Walk history forward from the most recent `/followup <goal>` root
+        hist = list(history or [])
+        root_idx = -1
+        for idx in range(len(hist) - 1, -1, -1):
+            m = hist[idx]
+            if m.get("role") != "user":
+                continue
+            c = str(m.get("content", "")).strip()
+            if re.match(r"(?i)^/plan\b", c):
+                break
+            if fu_prefix_re.match(c):
+                b = fu_prefix_re.sub("", c).strip()
+                if not ans_prefix_re.match(b) and b:
+                    root_idx = idx
+                    break
+
+        # Starting a brand-new `/followup <new goal>`
+        if explicit_fu and not is_explicit_answer and raw_body:
+            return raw_body, []
+
+        if root_idx == -1:
+            goal = ans_prefix_re.sub("", raw_body).strip() or "my current priorities and schedule"
+            return goal, []
+
+        original_goal = fu_prefix_re.sub("", str(hist[root_idx].get("content", "")).strip()).strip()
+        qa_pairs: list[tuple[str, str]] = []
+        last_q = ""
+        for m in hist[root_idx + 1 :]:
+            role = m.get("role")
+            c = str(m.get("content", "")).strip()
+            if not c:
+                continue
+            if role == "assistant":
+                last_q = c.splitlines()[0].strip()
+            elif role == "user":
+                b = ans_prefix_re.sub("", fu_prefix_re.sub("", c).strip()).strip()
+                if b:
+                    qa_pairs.append((last_q, b))
+                    last_q = ""
+
+        current_ans = ans_prefix_re.sub("", raw_body).strip()
+        if current_ans:
+            qa_pairs.append((last_q, current_ans))
+
+        return original_goal or "my current priorities and schedule", qa_pairs
+
     def _infer_diadem_intent(
         self, text: str, history: list[dict[str, str]] | None = None
     ) -> tuple[str | None, str]:
         """Automatically infer which Diadem to invoke from natural language (even without `/`),
         and resolve short retry turns like 'TRY AGAIN' back to the previous user request."""
         cleaned = text.strip()
+
+        # 0. Active multi-turn `/followup` continuation on plain free-text answers
+        if self._is_active_followup_continuation(cleaned, history):
+            return "__followup__", f"Answer: {cleaned}"
 
         # 1. Handle follow-up retries ("TRY AGAIN", "retry", "redo") using the last user turn
         if _RETRY_RE.match(cleaned) and history:
@@ -472,10 +562,12 @@ class TiaraOrchestrator:
         ctx = self._make_ctx(db)
 
         if slash_diadem == "__followup__":
-            mem_block = await self.memory.build_context_block(db, query=slash_body or cleaned)
-            live_ctx = await self._build_live_planning_context(db, slash_body or cleaned, ctx)
-            res = await self._execute_followup_mode(
-                prompt=slash_body or cleaned, history=history, mem_block=mem_block, live_ctx=live_ctx
+            res = await self._run_followup_turn(
+                db=db,
+                cleaned=cleaned,
+                extracted_prompt=slash_body,
+                history=history,
+                ctx=ctx,
             )
             db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=res["reply"]))
             await db.commit()
@@ -1201,46 +1293,16 @@ class TiaraOrchestrator:
         # Instant deterministic fast-paths (0ms LLM wait) for unambiguous commands:
         # 1) `/briefing`, 2) `/dump` Brain Dump Orchestrator, 3) explicit `/notes Title: Body`, 4) direct `/tasks ...`
         if scoped_diadem == "__followup__":
-            # Resolve the ORIGINAL goal + every answer given so far (never "Help me with __followup__." or bare "Selected: X")
-            raw_body = (extracted_prompt or "").strip()
-            fu_prefix_re = re.compile(r"(?i)^/(?:followup|follow_up)\b\s*")
-            original_goal = ""
-            answers: list[str] = []
-            for m in reversed(history or []):
-                if m.get("role") != "user":
-                    continue
-                content = str(m.get("content", "")).strip()
-                body = fu_prefix_re.sub("", content).strip()
-                if body.lower().startswith("selected:"):
-                    answers.insert(0, body.split(":", 1)[1].strip())
-                    continue
-                if body:
-                    original_goal = body
-                    break
-            if raw_body.lower().startswith("selected:"):
-                answers.append(raw_body.split(":", 1)[1].strip())
-            elif raw_body:
-                original_goal, answers = raw_body, []
-            original_goal = original_goal or "my current priorities and schedule"
-            eff_prompt = original_goal + (
-                "\nAnswers so far: " + "; ".join(a for a in answers if a) if answers else ""
-            )
             yield f"data: {json.dumps({'type': 'tool_start', 'diadem': 'followup', 'tool': 'clarify'}, ensure_ascii=False)}\n\n"
-            static_dossier = await self.memory.build_static_dossier(db)
-            live_ctx = await self._build_live_planning_context(db, eff_prompt, ctx)
-            # Count recent consecutive follow-up turns: after 2 answers, auto-build the tailored Plan!
-            fu_turns = len([a for a in answers if a])
-            if fu_turns >= 2:
-                res = await self._execute_plan_mode(db=db, goal=eff_prompt, history=history, mem_block=static_dossier)
-                if res.get("plan_card"):
-                    yield f"data: {json.dumps({'type': 'plan_card', 'plan': res['plan_card']}, ensure_ascii=False)}\n\n"
-                db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=res["reply"]))
-                await db.commit()
-                yield f"data: {json.dumps({'type': 'done', **res}, ensure_ascii=False)}\n\n"
-                return
-            res = await self._execute_followup_mode(
-                prompt=eff_prompt, history=history, mem_block=static_dossier, live_ctx=live_ctx, round_num=fu_turns + 1
+            res = await self._run_followup_turn(
+                db=db,
+                cleaned=cleaned,
+                extracted_prompt=extracted_prompt,
+                history=history,
+                ctx=ctx,
             )
+            if res.get("plan_card"):
+                yield f"data: {json.dumps({'type': 'plan_card', 'plan': res['plan_card']}, ensure_ascii=False)}\n\n"
             if res.get("followup_card"):
                 yield f"data: {json.dumps({'type': 'followup_card', 'followup': res['followup_card']}, ensure_ascii=False)}\n\n"
             db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=res["reply"]))
@@ -1648,66 +1710,229 @@ class TiaraOrchestrator:
 
         return "\n\n".join(parts)
 
+    async def _run_followup_turn(
+        self,
+        db: AsyncSession,
+        cleaned: str,
+        extracted_prompt: str | None,
+        history: list[dict[str, str]] | None,
+        ctx: DiademContext,
+    ) -> dict[str, Any]:
+        """Adaptive multi-turn Follow-Up coordinator: evaluates decision gaps dynamically across
+        1..6 rounds (no hardcoded 2-turn cutoff) and hands off to an executable Plan or direct
+        deliverable the moment all genuine ambiguities are resolved."""
+        MAX_FOLLOWUP_ROUNDS = 6
+        original_goal, qa_pairs = self._extract_followup_session(cleaned, extracted_prompt, history)
+        qa_summary = "\n".join(
+            f"- Q{i}: {q}\n  A{i}: {a}" if q else f"- Detail {i}: {a}"
+            for i, (q, a) in enumerate(qa_pairs, start=1)
+        )
+        eff_prompt = original_goal + (f"\n\nClarifications gathered so far:\n{qa_summary}" if qa_summary else "")
+        static_dossier = await self.memory.build_static_dossier(db)
+        live_ctx = await self._build_live_planning_context(db, original_goal, ctx)
+
+        # Safety circuit-breaker only after 6 answered rounds so an 8B model can never infinite-loop
+        if len(qa_pairs) >= MAX_FOLLOWUP_ROUNDS:
+            return await self._finish_followup_outcome(
+                db=db,
+                original_goal=original_goal,
+                eff_prompt=eff_prompt,
+                history=history,
+                mem_block=static_dossier,
+                live_ctx=live_ctx,
+            )
+
+        fu_res = await self._execute_followup_mode(
+            prompt=eff_prompt,
+            original_goal=original_goal,
+            qa_pairs=qa_pairs,
+            history=history,
+            mem_block=static_dossier,
+            live_ctx=live_ctx,
+            round_num=len(qa_pairs) + 1,
+        )
+        if fu_res.get("_handoff_complete"):
+            return await self._finish_followup_outcome(
+                db=db,
+                original_goal=original_goal,
+                eff_prompt=eff_prompt,
+                history=history,
+                mem_block=static_dossier,
+                live_ctx=live_ctx,
+                deliverable_kind=str(fu_res.get("_deliverable_kind") or "auto"),
+                precomputed_plan=fu_res.get("_precomputed_plan"),
+                direct_draft=fu_res.get("_direct_draft"),
+            )
+        return fu_res
+
+    async def _finish_followup_outcome(
+        self,
+        db: AsyncSession,
+        original_goal: str,
+        eff_prompt: str,
+        history: list[dict[str, str]] | None,
+        mem_block: str,
+        live_ctx: str,
+        deliverable_kind: str = "auto",
+        precomputed_plan: dict[str, Any] | None = None,
+        direct_draft: str | None = None,
+    ) -> dict[str, Any]:
+        """Deliver either an executable multi-step Plan or a finished written deliverable once Follow-Up converges."""
+        is_writing_goal = bool(
+            re.search(
+                r"(?i)\b(linkedin\s+post|tweet|x\s+post|thread|essay|caption|draft\s+(?:an?\s+)?(?:post|email|message|bio|pitch|letter)|write\s+(?:an?\s+)?(?:post|essay|pitch|bio))\b",
+                original_goal,
+            )
+        )
+        use_direct = (
+            deliverable_kind == "direct" or (deliverable_kind == "auto" and is_writing_goal)
+        ) and precomputed_plan is None
+
+        if use_direct:
+            if direct_draft and len(direct_draft.strip()) >= 40:
+                reply = _sanitize_and_ground_reply(direct_draft.strip())
+            else:
+                now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC (%A)")
+                synth_sys = (
+                    f"You are Tiara, {self.settings.owner_name}'s Chief of Staff & ghostwriter.\n"
+                    f"Now: {now_iso}.\n"
+                    "All clarifying questions have been answered. Synthesize the COMPLETE, ready-to-use deliverable now — "
+                    "sharp, authentic to Tobi's direct builder voice, zero AI cliches, honoring every clarification below.\n"
+                    + (f"\n[LIVE_CONTEXT]\n{live_ctx}\n" if live_ctx else "")
+                    + (f"\n{mem_block}\n" if mem_block else "")
+                )
+                reply = await self.llm.chat(
+                    messages=[
+                        {"role": "system", "content": synth_sys},
+                        {"role": "user", "content": eff_prompt},
+                    ],
+                    role="agent",
+                    temperature=0.35,
+                    max_tokens=520,
+                    think=True,
+                    allow_teacher=True,
+                )
+                reply = _sanitize_and_ground_reply(reply)
+            return {
+                "reply": reply,
+                "learned_fact_key": None,
+                "followup_card": None,
+                "plan_card": None,
+                "ui_card": None,
+                "approval_card": None,
+            }
+
+        return await self._execute_plan_mode(
+            db=db,
+            goal=eff_prompt,
+            history=history,
+            mem_block=mem_block,
+            precomputed_plan=precomputed_plan,
+        )
+
     async def _execute_followup_mode(
         self,
         prompt: str,
+        original_goal: str = "",
+        qa_pairs: list[tuple[str, str]] | None = None,
         history: list[dict[str, str]] | None = None,
         mem_block: str = "",
         live_ctx: str = "",
         round_num: int = 1,
     ) -> dict[str, Any]:
-        """Context-aware Interactive Follow-Up Interview: asks 1 sharp, grounded question at a time
-        with concrete answer options (never repeating prior options), max 2 rounds -> hands off to `/plan`."""
+        """Adaptive Decision-Gap Follow-Up Strategist: identifies remaining genuine decision gaps
+        and either asks the single highest-leverage next question (across as many turns as needed)
+        or marks `status: "complete"` immediately once all essential decisions are clear."""
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC (%A)")
+        already_answered = len(qa_pairs or [])
         sys_p = (
-            f"You are Tiara, {self.settings.owner_name}'s Chief-of-Staff strategist in Follow-Up Interview Mode (Round {round_num} of 2).\n"
+            f"You are Tiara, {self.settings.owner_name}'s Chief-of-Staff strategist in Adaptive Follow-Up Mode (Question #{round_num}).\n"
             f"Now: {now_iso} (Location: Minna, Nigeria; TZ: WAT).\n"
-            "STRICT INTERVIEW RULES:\n"
-            "1. Ask ONE concrete, specific clarifying question about the user's goal (e.g. which topic/course, target duration, or deadline).\n"
-            "2. Every option in `options` MUST be a DIRECT, CONCRETE answer to the question you just asked (e.g. if you ask 'Which math topic?', options MUST be concrete topics like 'Calculus / Differential Equations', 'Linear Algebra', 'Engineering Math Problem Sets' — NEVER generic meta-options or anything already asked/chosen in history!).\n"
-            "3. NEVER mention the word 'followup' or '__followup__' in your question.\n"
-            f"4. Set `ready_for_plan` to {'true' if round_num >= 2 else 'false'}.\n"
+            "DECISION-GAP INTERVIEW PROTOCOL:\n"
+            "1. Examine the user's Goal, Clarifications gathered so far, and [LIVE_CONTEXT] (schedule, tasks, notes, profile).\n"
+            "2. Identify `remaining_gaps`: concrete, high-impact decisions STILL UNKNOWN that materially change the plan or draft "
+            "(e.g. specific topic/angle, target audience, time slot/deadline, format/length, hard constraints). "
+            "NEVER include anything already answered in the Goal, prior answers, or [LIVE_CONTEXT]!\n"
+            "3. DYNAMIC STOPPING (NO FIXED TURN COUNT):\n"
+            "   - If `remaining_gaps` is EMPTY (you already have enough clarity to produce a great plan or draft — whether after 1, 2, 3, 4, or 5 answers), "
+            'set `"status": "complete"` and `"deliverable_kind": "plan"` (for tasks/schedules/study/research workflows) or `"direct"` (for writing a post/email/essay).\n'
+            "   - ONLY set `\"status\": \"complete\"` on Question #1 if the initial prompt already specified every key detail; otherwise ask at least 1 sharp question.\n"
+            "   - If 1 or more genuine gaps remain, set `\"status\": \"ask\"`, pick the SINGLE highest-leverage gap (`focus_dimension`, 2-4 words), "
+            "ask ONE crisp, specific question, and provide 3-4 concrete, mutually distinct answer options (`(Recommended) ...` first).\n"
+            "4. NEVER mention the word 'followup' or '__followup__'. Never repeat a prior question or option.\n"
             "Output ONLY valid JSON in English:\n"
-            '{"question": "<specific clarifying question>", '
+            '{"status": "ask"|"complete", '
+            '"deliverable_kind": "plan"|"direct", '
+            '"remaining_gaps": ["<gap 1>", "<gap 2>"], '
+            '"focus_dimension": "<short 2-4 word label for current question>", '
+            '"question": "<specific clarifying question (required when status=ask)>", '
             '"options": ["(Recommended) <concrete answer 1>", "<concrete answer 2>", "<concrete answer 3>"], '
-            '"context_note": "<1 short sentence referencing his real schedule/tasks>", '
-            f'"ready_for_plan": {"true" if round_num >= 2 else "false"}, '
-            '"plan_prompt": "<exact /plan command combining the original goal + all answers so far>"}\n'
+            '"context_note": "<optional 1 short sentence referencing real schedule/tasks/profile>", '
+            '"plan_prompt": "<exact /plan command combining original goal + all answers so far>"}\n'
             + (f"\n[LIVE_CONTEXT]\n{live_ctx}\n" if live_ctx else "")
             + (f"\n{mem_block}\n" if mem_block else "")
         )
         msgs: list[dict[str, Any]] = [{"role": "system", "content": sys_p}]
         if history:
-            msgs.extend(history[-6:])
+            msgs.extend(history[-8:])
         msgs.append({"role": "user", "content": prompt})
 
-        question = f"Before I build your plan for **{prompt[:80]}**, what is your main focus?"
+        goal_label = (original_goal or prompt).splitlines()[0][:80]
+        question = f"Before I put together **{goal_label}**, what is the most important angle or outcome to optimize for?"
         options = [
-            "(Recommended) Core concepts + worked problem sets",
-            "Past questions & exam-speed timed drills",
-            "Quick 2-hour high-yield summary",
+            "(Recommended) Practical, high-impact execution steps",
+            "Deep technical rigor & worked specifics",
+            "Fast, lightweight version first",
         ]
         context_note = ""
-        ready_for_plan = round_num >= 2
+        focus_dimension = "Primary Focus"
+        gaps_remaining = 2
+        ready_for_plan = False
         plan_prompt = f"/plan {prompt}"
         try:
             raw = await self.llm.chat(
                 messages=msgs,
                 role="agent",
                 temperature=0.25,
-                max_tokens=280,
+                max_tokens=340,
                 json_mode=True,
                 think=True,
                 allow_teacher=True,
             )
             parsed = json.loads(raw)
             if isinstance(parsed, dict):
+                # Direct plan dict compatibility (or model emitted a full plan directly once aligned)
+                if isinstance(parsed.get("steps"), list) and not parsed.get("question"):
+                    return {
+                        "_handoff_complete": True,
+                        "_deliverable_kind": "plan",
+                        "_precomputed_plan": parsed,
+                    }
+                status_val = str(parsed.get("status") or "").strip().lower()
+                raw_gaps = parsed.get("remaining_gaps")
+                gaps_list = [str(g).strip() for g in raw_gaps if str(g).strip()] if isinstance(raw_gaps, list) else None
+                if (
+                    status_val == "complete"
+                    or parsed.get("is_complete") is True
+                    or (already_answered >= 1 and gaps_list is not None and len(gaps_list) == 0 and not parsed.get("question"))
+                ):
+                    return {
+                        "_handoff_complete": True,
+                        "_deliverable_kind": str(parsed.get("deliverable_kind") or "auto").strip().lower(),
+                        "_direct_draft": str(parsed.get("deliverable") or parsed.get("draft") or "").strip() or None,
+                    }
                 if parsed.get("question"):
                     question = str(parsed["question"]).strip()
                 if isinstance(parsed.get("options"), list) and len(parsed["options"]) >= 2:
                     options = [str(o).strip() for o in parsed["options"][:4] if str(o).strip()]
                 context_note = str(parsed.get("context_note") or "").strip()
-                ready_for_plan = bool(parsed.get("ready_for_plan", round_num >= 2))
+                focus_dimension = str(parsed.get("focus_dimension") or "").strip()[:36] or focus_dimension
+                if gaps_list is not None:
+                    gaps_remaining = max(1, len(gaps_list))
+                    ready_for_plan = gaps_remaining <= 1
+                elif "ready_for_plan" in parsed:
+                    ready_for_plan = bool(parsed.get("ready_for_plan"))
+                    gaps_remaining = 1 if ready_for_plan else 2
                 if parsed.get("plan_prompt"):
                     plan_prompt = str(parsed["plan_prompt"]).strip()
                     if not plan_prompt.startswith("/plan"):
@@ -1721,6 +1946,8 @@ class TiaraOrchestrator:
             "options": options,
             "context_note": context_note,
             "context_prompt": prompt,
+            "focus_dimension": focus_dimension,
+            "gaps_remaining": gaps_remaining,
             "ready_for_plan": ready_for_plan,
             "plan_prompt": plan_prompt,
             "round": round_num,
@@ -1739,6 +1966,7 @@ class TiaraOrchestrator:
         goal: str,
         history: list[dict[str, str]] | None = None,
         mem_block: str = "",
+        precomputed_plan: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Context-Grounded Multi-Step Plan Builder: reads live Calendar/Tasks/Notes first,
         then designs a concrete, tailored 3-5 step executable plan."""
@@ -1779,38 +2007,39 @@ class TiaraOrchestrator:
             msgs.extend(history[-4:])
         msgs.append({"role": "user", "content": goal})
 
-        title = f"Plan: {goal[:60]}"
+        title = f"Plan: {goal.splitlines()[0][:60]}"
         overview = ""
         steps: list[dict[str, Any]] = []
         try:
-            raw = await self.llm.chat(
-                messages=msgs,
-                role="agent",
-                temperature=0.22,
-                max_tokens=480,
-                json_mode=True,
-                think=True,
-                allow_teacher=True,
-            )
-            parsed: dict[str, Any] | None = None
-            try:
-                parsed = json.loads(raw)
-            except json.JSONDecodeError:
-                # Salvage completed step objects even if JSON clipped near the end
-                t_m = re.search(r'"title"\s*:\s*"([^"]+)"', raw)
-                o_m = re.search(r'"overview"\s*:\s*"([^"]+)"', raw)
-                salvaged_steps = []
-                for sm in re.finditer(r'\{[^{}]*"title"\s*:\s*"[^"]+"[^{}]*\}', raw):
-                    try:
-                        salvaged_steps.append(json.loads(sm.group(0)))
-                    except Exception:
-                        continue
-                if salvaged_steps:
-                    parsed = {
-                        "title": t_m.group(1) if t_m else title,
-                        "overview": o_m.group(1) if o_m else "",
-                        "steps": salvaged_steps,
-                    }
+            parsed: dict[str, Any] | None = precomputed_plan
+            if parsed is None:
+                raw = await self.llm.chat(
+                    messages=msgs,
+                    role="agent",
+                    temperature=0.22,
+                    max_tokens=480,
+                    json_mode=True,
+                    think=True,
+                    allow_teacher=True,
+                )
+                try:
+                    parsed = json.loads(raw)
+                except json.JSONDecodeError:
+                    # Salvage completed step objects even if JSON clipped near the end
+                    t_m = re.search(r'"title"\s*:\s*"([^"]+)"', raw)
+                    o_m = re.search(r'"overview"\s*:\s*"([^"]+)"', raw)
+                    salvaged_steps = []
+                    for sm in re.finditer(r'\{[^{}]*"title"\s*:\s*"[^"]+"[^{}]*\}', raw):
+                        try:
+                            salvaged_steps.append(json.loads(sm.group(0)))
+                        except Exception:
+                            continue
+                    if salvaged_steps:
+                        parsed = {
+                            "title": t_m.group(1) if t_m else title,
+                            "overview": o_m.group(1) if o_m else "",
+                            "steps": salvaged_steps,
+                        }
             if isinstance(parsed, dict):
                 if parsed.get("title"):
                     title = str(parsed["title"]).strip()[:180]

@@ -1024,3 +1024,96 @@ def test_hipporag_multihop_deletion_and_sleep_compute(tmp_path: Path) -> None:
                 assert len(left) == 0
 
         asyncio.run(_check_deleted_edges())
+
+
+def test_adaptive_multiturn_followup_beyond_two_turns_and_freetext_reply(tmp_path: Path) -> None:
+    """Follow-Up must dynamically continue past 2 turns when gaps remain, accept plain free-text
+    replies without requiring `/followup`, and synthesize a direct deliverable for writing goals."""
+    app, _, fake_llm = _make_app(tmp_path)
+
+    def _sse(client, headers, message, history):
+        r = client.post("/v1/chat/stream", json={"message": message, "history": history}, headers=headers)
+        assert r.status_code == 200
+        events = [json.loads(line[6:]) for line in r.text.splitlines() if line.startswith("data: ")]
+        return {e["type"]: e for e in events}
+
+    with TestClient(app) as client:
+        headers = _auth(client)
+        goal = "/followup I want to craft a LinkedIn post about building Project Tiara"
+
+        # Turn 1 (Q1): asks Angle, 3 gaps left
+        fake_llm.next_json = json.dumps(
+            {
+                "status": "ask",
+                "deliverable_kind": "direct",
+                "remaining_gaps": ["Core angle", "Technical proof", "Length & CTA"],
+                "focus_dimension": "Core Angle",
+                "question": "Which narrative angle do you want to lead with?",
+                "options": ["(Recommended) Self-hosted 8B + HippoRAG 2", "Ambient Chrome & Android overlay"],
+            }
+        )
+        r1 = _sse(client, headers, goal, [])
+        assert "followup_card" in r1
+        assert r1["followup_card"]["followup"]["round"] == 1
+        assert r1["followup_card"]["followup"]["ready_for_plan"] is False
+
+        hist = [{"role": "user", "content": goal}, {"role": "assistant", "content": "Which narrative angle do you want to lead with?"}]
+
+        # Turn 2 (Q2): user picks option -> still 2 gaps left, so it MUST NOT cut off at 2 turns!
+        fake_llm.next_json = json.dumps(
+            {
+                "status": "ask",
+                "deliverable_kind": "direct",
+                "remaining_gaps": ["Technical proof", "Length & CTA"],
+                "focus_dimension": "Technical Proof",
+                "question": "Which concrete engineering result should anchor the middle of the post?",
+                "options": ["(Recommended) Eliminating hallucinations via DARE-TIES + DPO", "567 HippoRAG 2 graph edges"],
+            }
+        )
+        r2 = _sse(client, headers, "/followup Selected: (Recommended) Self-hosted 8B + HippoRAG 2", hist)
+        assert "followup_card" in r2, "Must NOT force-cutoff after 1 answer when 2 gaps remain"
+        assert r2["followup_card"]["followup"]["round"] == 2
+
+        hist += [
+            {"role": "user", "content": "/followup Selected: (Recommended) Self-hosted 8B + HippoRAG 2"},
+            {"role": "assistant", "content": "Which concrete engineering result should anchor the middle of the post?"},
+        ]
+
+        # Turn 3 (Q3): user types a PLAIN FREE-TEXT reply (no `/followup` prefix!) -> asks final Q3!
+        fake_llm.next_json = json.dumps(
+            {
+                "status": "ask",
+                "deliverable_kind": "direct",
+                "remaining_gaps": ["Length & CTA"],
+                "focus_dimension": "Length & CTA",
+                "question": "How punchy should we keep it, and what closing hook do you prefer?",
+                "options": ["(Recommended) Under 180 words + demo teaser", "Deep 300-word technical breakdown"],
+            }
+        )
+        r3 = _sse(client, headers, "Include both HippoRAG 2 and the hallucination benchmark jump", hist)
+        assert "followup_card" in r3, "Must continue to Round 3 when gaps remain AND accept free-text answers!"
+        assert r3["followup_card"]["followup"]["round"] == 3
+        assert r3["followup_card"]["followup"]["ready_for_plan"] is True
+
+        hist += [
+            {"role": "user", "content": "Include both HippoRAG 2 and the hallucination benchmark jump"},
+            {"role": "assistant", "content": "How punchy should we keep it, and what closing hook do you prefer?"},
+        ]
+
+        # Turn 4: 0 gaps left -> status=complete -> synthesizes direct LinkedIn post deliverable!
+        fake_llm.next_json = json.dumps(
+            {
+                "status": "complete",
+                "deliverable_kind": "direct",
+                "remaining_gaps": [],
+                "deliverable": "Most personal AI agents break on memory. Over the past week I built Project Tiara...",
+            }
+        )
+        r4 = _sse(client, headers, "Keep it under 180 words with a demo teaser", hist)
+        assert "followup_card" not in r4
+        assert "Project Tiara" in r4["done"]["reply"]
+
+        # Verify `/v1/chat/recent` returns the outbound reply for app-switch recovery
+        recent = client.get("/v1/chat/recent?limit=4", headers=headers)
+        assert recent.status_code == 200
+        assert any("Project Tiara" in m["content"] and m["direction"] == "outbound" for m in recent.json())

@@ -19,7 +19,7 @@ from app.auth.security import (
     verify_waha_hmac,
 )
 from app.config import Settings, get_settings
-from app.db.models import AgentPlan, ApprovalItem, Contact, DPOFeedbackPair, Episode, Fact, Note, Task
+from app.db.models import AgentPlan, ApprovalItem, Contact, DPOFeedbackPair, Episode, Fact, MessageLog, Note, Task
 from app.db.session import get_db
 
 router = APIRouter(prefix="/v1")
@@ -174,6 +174,100 @@ async def stream_chat_with_tiara(
     )
 
 
+@router.get("/chat/recent")
+async def recent_chat_messages(
+    limit: int = 12,
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    """Return recent owner inbound/outbound MessageLog rows so mobile clients can recover replies after app-switch socket drops."""
+    capped = max(1, min(limit, 40))
+    stmt = (
+        select(MessageLog)
+        .where(MessageLog.contact_id.is_(None))
+        .order_by(MessageLog.id.desc())
+        .limit(capped)
+    )
+    rows = list(reversed((await db.execute(stmt)).scalars().all()))
+    return [
+        {
+            "id": r.id,
+            "channel": r.channel,
+            "direction": r.direction,
+            "sender": r.sender,
+            "content": r.content,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        }
+        for r in rows
+    ]
+
+
+@router.post("/stt/transcribe")
+async def transcribe_voice_only(
+    request: Request,
+    audio: UploadFile = File(...),
+    _owner: str = Depends(require_owner),
+):
+    """Fast (2-8s) Whisper-only STT endpoint so mobile & browser clients get the transcript immediately
+    without risking a 60s reverse-proxy read timeout while 8B LLM inference runs."""
+    stt = request.app.state.stt
+    raw = await audio.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty audio recording received.")
+    ext = audio.filename.rsplit(".", 1)[-1].lower() if audio.filename and "." in audio.filename else "m4a"
+    suffix = "." + "".join(ch for ch in ext if ch.isalnum())[:8]
+    if suffix == ".":
+        suffix = ".m4a"
+    try:
+        transcript = await stt.transcribe_bytes(raw, suffix=suffix)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Voice transcription failed: {exc}") from exc
+    if not transcript.strip():
+        raise HTTPException(
+            status_code=422,
+            detail="No speech detected in that recording — try speaking closer to the mic.",
+        )
+    return {"transcript": transcript.strip()}
+
+
+@router.post("/chat/voice/stream")
+async def stream_voice_chat_with_tiara(
+    request: Request,
+    audio: UploadFile = File(...),
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    """SSE-streamed voice turn: emits `status` -> `transcript` -> `stream_owner_message` chunks
+    so bytes flow continuously and reverse proxies never drop long 8B responses with HTTP 500/502."""
+    stt = request.app.state.stt
+    orch = request.app.state.orchestrator
+    raw = await audio.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty audio recording received.")
+    ext = audio.filename.rsplit(".", 1)[-1].lower() if audio.filename and "." in audio.filename else "webm"
+    suffix = "." + ("".join(ch for ch in ext if ch.isalnum())[:8] or "webm")
+
+    async def _gen():
+        yield f"data: {json.dumps({'type': 'status', 'text': 'Transcribing voice…'}, ensure_ascii=False)}\n\n"
+        try:
+            transcript = (await stt.transcribe_bytes(raw, suffix=suffix)).strip()
+        except Exception as exc:
+            yield f"data: {json.dumps({'type': 'error', 'detail': f'Voice transcription failed: {exc}'}, ensure_ascii=False)}\n\n"
+            return
+        if not transcript:
+            yield f"data: {json.dumps({'type': 'error', 'detail': 'No speech detected in that recording — try speaking closer to the mic.'}, ensure_ascii=False)}\n\n"
+            return
+        yield f"data: {json.dumps({'type': 'transcript', 'text': transcript}, ensure_ascii=False)}\n\n"
+        async for chunk in orch.stream_owner_message(db=db, text=transcript, channel="voice_api"):
+            yield chunk
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 @router.post("/chat/voice")
 async def voice_chat_with_tiara(
     request: Request,
@@ -186,15 +280,19 @@ async def voice_chat_with_tiara(
     raw = await audio.read()
     if not raw:
         raise HTTPException(status_code=400, detail="Empty audio recording received.")
-    suffix = "." + (audio.filename.rsplit(".", 1)[-1] if audio.filename and "." in audio.filename else "webm")
+    ext = audio.filename.rsplit(".", 1)[-1].lower() if audio.filename and "." in audio.filename else "webm"
+    suffix = "." + ("".join(ch for ch in ext if ch.isalnum())[:8] or "webm")
     try:
         transcript = await stt.transcribe_bytes(raw, suffix=suffix)
     except Exception as exc:
         raise HTTPException(status_code=422, detail=f"Voice transcription failed: {exc}") from exc
     if not transcript.strip():
         raise HTTPException(status_code=422, detail="No speech detected in that recording — try speaking closer to the mic.")
-    result = await orch.handle_owner_message(db=db, text=transcript, channel="voice_api")
-    return {"transcript": transcript, **result}
+    try:
+        result = await orch.handle_owner_message(db=db, text=transcript.strip(), channel="voice_api")
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Tiara voice reply interrupted: {exc}") from exc
+    return {"transcript": transcript.strip(), **result}
 
 
 # --- Approvals & Edit-to-DPO Flywheel ---
