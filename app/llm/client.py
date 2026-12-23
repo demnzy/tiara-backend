@@ -89,7 +89,7 @@ class DualModelClient:
         tools: list[dict] | None = None,
     ) -> tuple[str, dict, dict]:
         eff_think = bool(think and self.settings.enable_hybrid_thinking)
-        eff_max_tokens = max_tokens + (320 if eff_think else 0)
+        eff_max_tokens = max_tokens + (600 if eff_think else 0)
         if use_teacher:
             base = self.settings.teacher_base_url.rstrip("/")
             url = f"{base}/chat/completions"
@@ -119,6 +119,10 @@ class DualModelClient:
                 "messages": adj_messages,
                 "temperature": temperature,
                 "max_tokens": eff_max_tokens,
+                # Ollama /v1/chat/completions maps `reasoning_effort: "none"` -> `think: false`
+                # (prevents Qwen3 from burning max_tokens inside `message.reasoning` and returning empty content!)
+                "reasoning_effort": "low" if eff_think else "none",
+                "think": eff_think,
                 "options": {"num_ctx": 4096, "num_thread": 4},
             }
         if json_mode:
@@ -241,6 +245,9 @@ class DualModelClient:
                     try:
                         obj = json.loads(chunk)
                         delta = (obj.get("choices") or [{}])[0].get("delta") or {}
+                        reasoning = delta.get("reasoning") or delta.get("reasoning_content")
+                        if reasoning:
+                            yield {"type": "thinking", "text": str(reasoning)}
                         token = delta.get("content")
                         if token:
                             async for ev in _flush_text(str(token)):
