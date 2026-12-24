@@ -1130,3 +1130,73 @@ def test_adaptive_multiturn_followup_beyond_two_turns_and_freetext_reply(tmp_pat
         )
         assert "followup_card" not in r_greet
         assert "tool_start" not in r_greet or r_greet["tool_start"].get("diadem") != "followup"
+
+
+def test_proactive_ask_user_dismiss_and_semantic_anti_loop(tmp_path: Path) -> None:
+    """Verify:
+    1. Underspecified goal WITHOUT `/followup` proactively triggers `FollowUpSession` + `session_id`.
+    2. Duplicate question from LLM is intercepted by anti-noodling and completes cleanly.
+    3. `POST /v1/followups/{id}/dismiss` cancels an active session so follow-up never hijacks next turn.
+    """
+    app, _, fake_llm = _make_app(tmp_path)
+
+    def _sse(client, headers, message, history=None, session_id=None):
+        payload = {"message": message, "history": history or []}
+        if session_id:
+            payload["followup_session_id"] = session_id
+        r = client.post("/v1/chat/stream", json=payload, headers=headers)
+        assert r.status_code == 200
+        events = [json.loads(line[6:]) for line in r.text.splitlines() if line.startswith("data: ")]
+        return {e["type"]: e for e in events}
+
+    with TestClient(app) as client:
+        headers = _auth(client)
+
+        # 1. Proactive clarification WITHOUT typing `/followup`
+        fake_llm.next_json = json.dumps(
+            {
+                "status": "ask",
+                "deliverable_kind": "plan",
+                "remaining_gaps": ["Focus courses", "Daily study window"],
+                "focus_dimension": "Focus Courses",
+                "question": "Which courses are your top priority this week?",
+                "options": ["(Recommended) MCE 311 + GET 311", "Control Systems only"],
+            }
+        )
+        r1 = _sse(client, headers, "Help me plan my study week")
+        assert "followup_card" in r1
+        sid = r1["followup_card"]["followup"]["session_id"]
+        assert sid
+        assert r1["followup_card"]["followup"]["proactive"] is True
+
+        # 2. Anti-noodling: LLM tries to repeat the exact same question -> intercepted & hands off to Plan!
+        fake_llm.next_json = json.dumps(
+            {
+                "status": "ask",
+                "remaining_gaps": ["Focus courses"],
+                "question": "Which courses are your top priority this week?",
+                "options": ["MCE 311", "GET 311"],
+            }
+        )
+        r2 = _sse(client, headers, "MCE 311 and GET 311", session_id=sid)
+        assert "followup_card" not in r2, "Duplicate question must be intercepted by anti-noodling"
+        assert "plan_card" in r2, "Anti-noodling must hand off cleanly to a plan"
+
+        # 3. Start another proactive session, then explicitly dismiss it -> next message routes normally
+        fake_llm.next_json = json.dumps(
+            {
+                "status": "ask",
+                "remaining_gaps": ["Angle"],
+                "question": "What angle should your LinkedIn post highlight?",
+                "options": ["Builder story", "Technical deep-dive"],
+            }
+        )
+        r3 = _sse(client, headers, "Help me write a LinkedIn post about Tiara")
+        sid2 = r3["followup_card"]["followup"]["session_id"]
+        rd = client.post(f"/v1/followups/{sid2}/dismiss", headers=headers)
+        assert rd.status_code == 200
+        assert rd.json()["status"] == "cancelled"
+
+        r4 = _sse(client, headers, "Explain PID derivative control briefly")
+        assert "followup_card" not in r4
+        assert "tool_start" not in r4 or r4["tool_start"].get("diadem") != "followup"

@@ -19,7 +19,7 @@ from app.auth.security import (
     verify_waha_hmac,
 )
 from app.config import Settings, get_settings
-from app.db.models import AgentPlan, ApprovalItem, Contact, DPOFeedbackPair, Episode, Fact, MessageLog, Note, Task
+from app.db.models import AgentPlan, ApprovalItem, Contact, DPOFeedbackPair, Episode, Fact, FollowUpSession, MessageLog, Note, Task
 from app.db.session import get_db
 
 router = APIRouter(prefix="/v1")
@@ -42,6 +42,7 @@ class ChatRequest(BaseModel):
     history: list[dict[str, str]] = []
     active_diadem: str | None = None
     surface_context: dict[str, Any] | None = None
+    followup_session_id: str | None = None
 
 
 class ApprovalResolveRequest(BaseModel):
@@ -149,6 +150,7 @@ async def chat_with_tiara(
         history=body.history,
         active_diadem=body.active_diadem,
         surface_context=body.surface_context,
+        followup_session_id=body.followup_session_id,
     )
 
 
@@ -168,10 +170,28 @@ async def stream_chat_with_tiara(
             history=body.history,
             active_diadem=body.active_diadem,
             surface_context=body.surface_context,
+            followup_session_id=body.followup_session_id,
         ),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@router.post("/followups/{session_id}/dismiss")
+async def dismiss_followup_session(
+    session_id: str,
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    """Explicitly cancel an active Follow-Up interview session so it never intercepts subsequent messages."""
+    row = (
+        await db.execute(select(FollowUpSession).where(FollowUpSession.id == session_id))
+    ).scalar_one_or_none()
+    if row is None:
+        return {"ok": True, "id": session_id, "status": "not_found"}
+    row.status = "cancelled"
+    await db.commit()
+    return {"ok": True, "id": row.id, "status": row.status}
 
 
 @router.get("/chat/recent")

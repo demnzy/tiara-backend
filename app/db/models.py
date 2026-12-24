@@ -258,3 +258,18 @@ class SleepInsight(Base):
     metadata_json: Mapped[dict] = mapped_column(JSON, default=dict)
     active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class FollowUpSession(Base):
+    """Explicit persisted state machine for Tiara's adaptive clarification / proactive `ask_user` interviews."""
+
+    __tablename__ = "followup_sessions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    goal: Mapped[str] = mapped_column(Text)
+    qa_pairs_json: Mapped[list] = mapped_column(JSON, default=list)
+    asked_questions_json: Mapped[list] = mapped_column(JSON, default=list)
+    deliverable_kind: Mapped[str] = mapped_column(String(24), default="auto")  # auto | plan | direct
+    status: Mapped[str] = mapped_column(String(24), default="awaiting_answer", index=True)  # awaiting_answer | completed | cancelled | parked
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)

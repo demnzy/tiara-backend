@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
+import math
 import re
 import secrets
 from typing import Any
@@ -13,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
-from app.db.models import AgentPlan, ApprovalItem, Contact, MessageLog, Task
+from app.db.models import AgentPlan, ApprovalItem, Contact, FollowUpSession, MessageLog, Task
 from app.diadems.base import DiademContext
 from app.diadems.registry import DiademRegistry
 from app.events.bus import EventBus
@@ -80,6 +81,27 @@ _UI_WORKSPACES: dict[str, str] = {
 _SYSTEM2_RE = re.compile(
     r"(?i)\b(compare|analyze|critique|trade-?offs?|architecture|strategy|multi-step|why\s+did|how\s+should\s+i)\b"
 )
+_GREETING_OR_CANCEL_RE = re.compile(
+    r"(?i)^(?:hi|hey|hello|yo|sup|good\s+(?:morning|afternoon|evening)|"
+    r"thanks?|thank\s+you|ok(?:ay)?|cool|nice|cancel|stop|exit|never\s*mind|forget\s+it)\b"
+)
+# Strictly calibrated proactive `ask_user` gate: only fires on genuinely underspecified,
+# high-entropy planning/creation goals (<= 16 words, no specific clock time / concrete spec yet).
+_PROACTIVE_CLARIFY_RE = re.compile(
+    r"(?i)^(?:help\s+me\s+|i\s+(?:want|need)\s+to\s+|can\s+you\s+help\s+me\s+|let'?s\s+)"
+    r"(?:plan|prep|prepare|organize|craft|build\s+a\s+(?:plan|roadmap|schedule|strategy)|"
+    r"design\s+a\s+(?:plan|roadmap|schedule|strategy)|write\s+a\s+(?:linkedin\s+post|blog\s+post|pitch|essay|thread|proposal))\b"
+)
+_FOLLOWUP_TTL_SECONDS = 900  # 15-minute implicit session TTL
+
+
+def _vec_cosine(a: list[float] | None, b: list[float] | None) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    return (dot / (na * nb)) if (na > 0.0 and nb > 0.0) else 0.0
 _LEAKED_TAG_RE = re.compile(
     r"\[/?(?:CORE_DOSSIER[^\]]*|RETRIEVED_DETAILS|RELEVANT_NOTES|RECENT_EPISODES|ACTIVE_SCREEN_CONTEXT[^\]]*|STYLE:[^\]]*|SLEEP_INSIGHTS)\]\s*",
     re.IGNORECASE,
@@ -217,112 +239,133 @@ class TiaraOrchestrator:
                 return resolved, stripped
         return active_diadem, text
 
-    @staticmethod
-    def _is_active_followup_continuation(cleaned: str, history: list[dict[str, str]] | None) -> bool:
-        """Detect when the user is typing a free-form answer directly to an IMMEDIATELY active `/followup` question.
-        Never hijacks greetings, cancel/exit phrases, or normal chat turns after an old `/followup`."""
-        if not history or len(history) < 2 or cleaned.startswith("/"):
-            return False
-        # Never hijack greetings, chitchat, or explicit exit/cancel phrases into `/followup`
-        if re.match(
-            r"(?i)^(?:hi|hey|hello|yo|sup|good\s+(?:morning|afternoon|evening)|"
-            r"thanks?|thank\s+you|ok(?:ay)?|cool|nice|cancel|stop|exit|never\s*mind|forget\s+it)\b",
-            cleaned,
-        ):
-            return False
+    async def _embed_text_safe(self, text: str) -> list[float] | None:
+        try:
+            vec = await self.memory.embedder.embed_one(text)
+            return list(vec) if vec else None
+        except Exception:
+            return None
 
-        # The very last message in history must be a concise assistant follow-up question (not a long normal reply)
-        last_msg = history[-1]
-        if last_msg.get("role") != "assistant":
-            return False
-        last_assistant = str(last_msg.get("content", "")).strip()
-        if not last_assistant or "?" not in last_assistant or len(last_assistant) > 360:
-            return False
-        if "Drafted a **" in last_assistant:
-            return False
-
-        fu_re = re.compile(r"(?i)^/(?:followup|follow_up)\b")
-        # Walk strictly contiguous recent Q&A pairs (at most 5 turns back):
-        # Every assistant message inside an active interview is a short question ending with `?`.
-        # If any assistant message in between was a normal non-question reply, the old interview ended!
-        non_fu_user_turns = 0
-        for msg in reversed(history[-10:]):
-            role = msg.get("role", "")
-            content = str(msg.get("content", "")).strip()
-            if not content:
-                continue
-            if role == "assistant":
-                if "?" not in content or "Drafted a **" in content or len(content) > 360:
-                    return False
-            elif role == "user":
-                if fu_re.match(content):
-                    return True
-                if content.startswith("/"):
-                    return False
-                non_fu_user_turns += 1
-                if non_fu_user_turns > 3:
-                    return False
-        return False
-
-    def _extract_followup_session(
+    async def _get_active_followup_session(
         self,
+        db: AsyncSession,
+        followup_session_id: str | None = None,
+    ) -> FollowUpSession | None:
+        """Fetch an active `awaiting_answer` FollowUpSession (by explicit ID or within the 15-minute TTL)."""
+        if followup_session_id:
+            row = (
+                await db.execute(
+                    select(FollowUpSession).where(
+                        FollowUpSession.id == followup_session_id,
+                        FollowUpSession.status == "awaiting_answer",
+                    )
+                )
+            ).scalar_one_or_none()
+            if row is not None:
+                return row
+
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=_FOLLOWUP_TTL_SECONDS)
+        stmt = (
+            select(FollowUpSession)
+            .where(FollowUpSession.status == "awaiting_answer")
+            .order_by(FollowUpSession.updated_at.desc())
+            .limit(1)
+        )
+        row = (await db.execute(stmt)).scalar_one_or_none()
+        if row is None:
+            return None
+        upd = row.updated_at
+        if upd is not None:
+            if upd.tzinfo is None:
+                upd = upd.replace(tzinfo=timezone.utc)
+            if upd < cutoff:
+                row.status = "parked"
+                await db.commit()
+                return None
+        return row
+
+    async def _park_open_followup_sessions(self, db: AsyncSession, status: str = "parked") -> None:
+        rows = (
+            await db.execute(select(FollowUpSession).where(FollowUpSession.status == "awaiting_answer"))
+        ).scalars().all()
+        if rows:
+            for r in rows:
+                r.status = status
+            await db.commit()
+
+    @staticmethod
+    def _is_underspecified_proactive_goal(cleaned: str) -> bool:
+        """Strictly calibrated Ask-when-Needed (AwN) gate: True ONLY for broad, high-entropy
+        planning/creation goals that genuinely benefit from 1-3 clarifying questions before acting."""
+        if not cleaned or cleaned.startswith("/") or len(cleaned.split()) > 16:
+            return False
+        if _GREETING_OR_CANCEL_RE.match(cleaned):
+            return False
+        if not _PROACTIVE_CLARIFY_RE.match(cleaned):
+            return False
+        # If the user already specified concrete clock times or word counts/dates, let normal execution proceed
+        if re.search(r"\b(\d{1,2}:\d{2}|\d{1,2}\s*(?:am|pm)|\d+\s*words?|\d+\s*hours?)\b", cleaned, re.IGNORECASE):
+            return False
+        return True
+
+    async def _resolve_followup_routing(
+        self,
+        db: AsyncSession,
         cleaned: str,
+        scoped_diadem: str | None,
         extracted_prompt: str | None,
-        history: list[dict[str, str]] | None,
-    ) -> tuple[str, list[tuple[str, str]]]:
-        """Reconstruct `(original_goal, [(question, answer), ...])` across any number of follow-up turns,
-        supporting both quick-option chips (`Selected: ...`) and free-text typed answers."""
-        fu_prefix_re = re.compile(r"(?i)^/(?:followup|follow_up)\b\s*")
-        ans_prefix_re = re.compile(r"(?i)^(?:selected|answer)\s*:\s*")
-        raw_body = (extracted_prompt if extracted_prompt is not None else fu_prefix_re.sub("", cleaned)).strip()
-        explicit_fu = bool(fu_prefix_re.match(cleaned))
-        is_explicit_answer = bool(ans_prefix_re.match(raw_body))
+        followup_session_id: str | None,
+        surface_context: dict[str, Any] | None,
+        is_quoted_or_draft: bool,
+    ) -> tuple[str | None, str | None, FollowUpSession | None, bool]:
+        """Stateful Follow-Up Router (LangGraph interrupt/resume + Ask-when-Needed + Topic-Pivot Escape).
+        Returns `(scoped_diadem, extracted_prompt, active_session, is_proactive)`."""
+        # 1. Explicit `/followup ...` command
+        if scoped_diadem == "__followup__":
+            ans_re = re.compile(r"(?i)^(?:selected|answer)\s*:\s*")
+            raw_body = (extracted_prompt or "").strip()
+            if ans_re.match(raw_body) or followup_session_id:
+                session = await self._get_active_followup_session(db, followup_session_id)
+                return "__followup__", extracted_prompt, session, False
+            # Brand-new `/followup <goal>` parks any stale open session
+            await self._park_open_followup_sessions(db, status="parked")
+            return "__followup__", extracted_prompt, None, False
 
-        # Walk history forward from the most recent `/followup <goal>` root
-        hist = list(history or [])
-        root_idx = -1
-        for idx in range(len(hist) - 1, -1, -1):
-            m = hist[idx]
-            if m.get("role") != "user":
-                continue
-            c = str(m.get("content", "")).strip()
-            if re.match(r"(?i)^/plan\b", c):
-                break
-            if fu_prefix_re.match(c):
-                b = fu_prefix_re.sub("", c).strip()
-                if not ans_prefix_re.match(b) and b:
-                    root_idx = idx
-                    break
+        # 2. Any other explicit `/slash` or Diadem command parks any open FollowUpSession cleanly
+        if scoped_diadem is not None:
+            await self._park_open_followup_sessions(db, status="parked")
+            return scoped_diadem, extracted_prompt, None, False
 
-        # Starting a brand-new `/followup <new goal>`
-        if explicit_fu and not is_explicit_answer and raw_body:
-            return raw_body, []
+        # 3. Check for an active `FollowUpSession` (explicit `followup_session_id` OR within 15-min TTL)
+        session = await self._get_active_followup_session(db, followup_session_id)
+        if session is not None:
+            # Greetings, cancel/exit phrases, or unrelated standalone questions escape & park the session!
+            if _GREETING_OR_CANCEL_RE.match(cleaned):
+                session.status = "cancelled" if re.match(r"(?i)^(?:cancel|stop|exit|never\s*mind|forget\s+it)\b", cleaned) else "parked"
+                await db.commit()
+                return None, cleaned, None, False
 
-        if root_idx == -1:
-            goal = ans_prefix_re.sub("", raw_body).strip() or "my current priorities and schedule"
-            return goal, []
+            if not followup_session_id:
+                # Semantic topic-pivot check on standalone questions (e.g. "What is my CGPA?" mid-interview)
+                looks_standalone_q = cleaned.endswith("?") or bool(
+                    re.match(r"(?i)^(?:what\s+is|who\s+is|how\s+does|explain|tell\s+me\s+about|did\s+i)\b", cleaned)
+                )
+                if looks_standalone_q and len(cleaned.split()) >= 3:
+                    last_q = (session.asked_questions_json or [""])[-1]
+                    v_msg = await self._embed_text_safe(cleaned)
+                    v_ctx = await self._embed_text_safe(f"{session.goal} {last_q}")
+                    if v_msg and v_ctx and _vec_cosine(v_msg, v_ctx) < 0.25:
+                        session.status = "parked"
+                        await db.commit()
+                        return None, cleaned, None, False
 
-        original_goal = fu_prefix_re.sub("", str(hist[root_idx].get("content", "")).strip()).strip()
-        qa_pairs: list[tuple[str, str]] = []
-        last_q = ""
-        for m in hist[root_idx + 1 :]:
-            role = m.get("role")
-            c = str(m.get("content", "")).strip()
-            if not c:
-                continue
-            if role == "assistant":
-                last_q = c.splitlines()[0].strip()
-            elif role == "user":
-                b = ans_prefix_re.sub("", fu_prefix_re.sub("", c).strip()).strip()
-                if b:
-                    qa_pairs.append((last_q, b))
-                    last_q = ""
+            return "__followup__", f"Answer: {cleaned}", session, False
 
-        current_ans = ans_prefix_re.sub("", raw_body).strip()
-        if current_ans:
-            qa_pairs.append((last_q, current_ans))
+        # 4. Proactive `ask_user` gate (only for underspecified high-entropy planning/creation goals)
+        if not is_quoted_or_draft and not surface_context and self._is_underspecified_proactive_goal(cleaned):
+            return "__followup__", cleaned, None, True
 
-        return original_goal or "my current priorities and schedule", qa_pairs
+        return None, extracted_prompt, None, False
 
     def _infer_diadem_intent(
         self, text: str, history: list[dict[str, str]] | None = None
@@ -330,10 +373,6 @@ class TiaraOrchestrator:
         """Automatically infer which Diadem to invoke from natural language (even without `/`),
         and resolve short retry turns like 'TRY AGAIN' back to the previous user request."""
         cleaned = text.strip()
-
-        # 0. Active multi-turn `/followup` continuation on plain free-text answers
-        if self._is_active_followup_continuation(cleaned, history):
-            return "__followup__", f"Answer: {cleaned}"
 
         # 1. Handle follow-up retries ("TRY AGAIN", "retry", "redo") using the last user turn
         if _RETRY_RE.match(cleaned) and history:
@@ -555,13 +594,14 @@ class TiaraOrchestrator:
         history: list[dict[str, str]] | None = None,
         active_diadem: str | None = None,
         surface_context: dict[str, Any] | None = None,
+        followup_session_id: str | None = None,
     ) -> dict[str, Any]:
         """Handle a direct message, `/slash` Diadem command, or Diadem Workspace instruction from Tobi."""
         cleaned = text.strip()
         db.add(MessageLog(channel=channel, direction="inbound", sender=self.settings.owner_name, content=cleaned))
         await db.commit()
 
-        # 0. Explicit `/slash` Diadem invocation -> structural/retry inference -> neural semantic embedding router
+        # 0. Explicit `/slash` Diadem invocation -> structural/retry inference -> stateful FollowUpSession -> semantic router
         slash_diadem, slash_body = self._extract_slash_diadem(cleaned, active_diadem)
         is_quoted_or_draft = (
             cleaned.startswith(">")
@@ -570,6 +610,15 @@ class TiaraOrchestrator:
         )
         if slash_diadem is None and not is_quoted_or_draft:
             slash_diadem, slash_body = self._infer_diadem_intent(cleaned, history=history)
+        slash_diadem, slash_body, active_fu_session, is_proactive_fu = await self._resolve_followup_routing(
+            db=db,
+            cleaned=cleaned,
+            scoped_diadem=slash_diadem,
+            extracted_prompt=slash_body,
+            followup_session_id=followup_session_id,
+            surface_context=surface_context,
+            is_quoted_or_draft=is_quoted_or_draft,
+        )
         if (
             slash_diadem is None
             and not is_quoted_or_draft
@@ -589,6 +638,8 @@ class TiaraOrchestrator:
                 extracted_prompt=slash_body,
                 history=history,
                 ctx=ctx,
+                session=active_fu_session,
+                proactive=is_proactive_fu,
             )
             db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=res["reply"]))
             await db.commit()
@@ -1270,6 +1321,7 @@ class TiaraOrchestrator:
         history: list[dict[str, str]] | None = None,
         active_diadem: str | None = None,
         surface_context: dict[str, Any] | None = None,
+        followup_session_id: str | None = None,
     ) -> AsyncIterator[str]:
         """Industry-standard ReAct SSE loop: Semantic Tool Retrieval -> Ollama native `tools`
         (with automatic JSON-mode / plain-stream resilience) -> 3-Tier Policy Engine -> typed UI cards."""
@@ -1280,7 +1332,7 @@ class TiaraOrchestrator:
             yield f"data: {json.dumps({'type': 'done', **res}, ensure_ascii=False)}\n\n"
             return
 
-        # Parse optional `/diadem` mention -> structural/retry inference -> neural semantic embedding router
+        # Parse optional `/diadem` mention -> structural/retry inference -> stateful FollowUpSession -> semantic router
         scoped_diadem, extracted_prompt = self._extract_slash_diadem(cleaned, active_diadem)
         is_quoted_or_draft = (
             cleaned.startswith(">")
@@ -1289,6 +1341,15 @@ class TiaraOrchestrator:
         )
         if scoped_diadem is None and not is_quoted_or_draft:
             scoped_diadem, extracted_prompt = self._infer_diadem_intent(cleaned, history=history)
+        scoped_diadem, extracted_prompt, active_fu_session, is_proactive_fu = await self._resolve_followup_routing(
+            db=db,
+            cleaned=cleaned,
+            scoped_diadem=scoped_diadem,
+            extracted_prompt=extracted_prompt,
+            followup_session_id=followup_session_id,
+            surface_context=surface_context,
+            is_quoted_or_draft=is_quoted_or_draft,
+        )
         if (
             scoped_diadem is None
             and not is_quoted_or_draft
@@ -1321,6 +1382,8 @@ class TiaraOrchestrator:
                 extracted_prompt=extracted_prompt,
                 history=history,
                 ctx=ctx,
+                session=active_fu_session,
+                proactive=is_proactive_fu,
             )
             if res.get("plan_card"):
                 yield f"data: {json.dumps({'type': 'plan_card', 'plan': res['plan_card']}, ensure_ascii=False)}\n\n"
@@ -1738,12 +1801,46 @@ class TiaraOrchestrator:
         extracted_prompt: str | None,
         history: list[dict[str, str]] | None,
         ctx: DiademContext,
+        session: FollowUpSession | None = None,
+        proactive: bool = False,
     ) -> dict[str, Any]:
-        """Adaptive multi-turn Follow-Up coordinator: evaluates decision gaps dynamically across
-        1..6 rounds (no hardcoded 2-turn cutoff) and hands off to an executable Plan or direct
-        deliverable the moment all genuine ambiguities are resolved."""
+        """Stateful Adaptive Follow-Up Coordinator (LangGraph interrupt/resume + anti-noodling):
+        - Persists `FollowUpSession` in DB (zero history regex guessing).
+        - Uses `fastembed` cosine similarity (`>= 0.82`) to intercept semantic duplicate questions.
+        - Dynamically asks 1..6 questions purely as needed and marks the session `completed` on handoff."""
         MAX_FOLLOWUP_ROUNDS = 6
-        original_goal, qa_pairs = self._extract_followup_session(cleaned, extracted_prompt, history)
+        ans_prefix_re = re.compile(r"(?i)^(?:selected|answer)\s*:\s*")
+        fu_prefix_re = re.compile(r"(?i)^/(?:followup|follow_up)\b\s*")
+        raw_body = (extracted_prompt if extracted_prompt is not None else fu_prefix_re.sub("", cleaned)).strip()
+
+        if session is None:
+            goal = ans_prefix_re.sub("", raw_body).strip() or "my current priorities and schedule"
+            session = FollowUpSession(
+                goal=goal,
+                qa_pairs_json=[],
+                asked_questions_json=[],
+                deliverable_kind="auto",
+                status="awaiting_answer",
+            )
+            db.add(session)
+            await db.commit()
+            await db.refresh(session)
+        else:
+            answer_text = ans_prefix_re.sub("", raw_body).strip()
+            if answer_text:
+                last_q = (session.asked_questions_json or [""])[-1]
+                qa_list = list(session.qa_pairs_json or [])
+                qa_list.append({"q": last_q, "a": answer_text})
+                session.qa_pairs_json = qa_list
+                session.updated_at = datetime.now(timezone.utc)
+                await db.commit()
+
+        original_goal = session.goal
+        qa_pairs: list[tuple[str, str]] = [
+            (str(item.get("q", "")), str(item.get("a", "")))
+            for item in (session.qa_pairs_json or [])
+            if isinstance(item, dict) and str(item.get("a", "")).strip()
+        ]
         qa_summary = "\n".join(
             f"- Q{i}: {q}\n  A{i}: {a}" if q else f"- Detail {i}: {a}"
             for i, (q, a) in enumerate(qa_pairs, start=1)
@@ -1754,6 +1851,8 @@ class TiaraOrchestrator:
 
         # Safety circuit-breaker only after 6 answered rounds so an 8B model can never infinite-loop
         if len(qa_pairs) >= MAX_FOLLOWUP_ROUNDS:
+            session.status = "completed"
+            await db.commit()
             return await self._finish_followup_outcome(
                 db=db,
                 original_goal=original_goal,
@@ -1761,6 +1860,7 @@ class TiaraOrchestrator:
                 history=history,
                 mem_block=static_dossier,
                 live_ctx=live_ctx,
+                deliverable_kind=session.deliverable_kind or "auto",
             )
 
         fu_res = await self._execute_followup_mode(
@@ -1771,8 +1871,11 @@ class TiaraOrchestrator:
             mem_block=static_dossier,
             live_ctx=live_ctx,
             round_num=len(qa_pairs) + 1,
+            proactive=proactive,
         )
         if fu_res.get("_handoff_complete"):
+            session.status = "completed"
+            await db.commit()
             return await self._finish_followup_outcome(
                 db=db,
                 original_goal=original_goal,
@@ -1780,10 +1883,52 @@ class TiaraOrchestrator:
                 history=history,
                 mem_block=static_dossier,
                 live_ctx=live_ctx,
-                deliverable_kind=str(fu_res.get("_deliverable_kind") or "auto"),
+                deliverable_kind=str(fu_res.get("_deliverable_kind") or session.deliverable_kind or "auto"),
                 precomputed_plan=fu_res.get("_precomputed_plan"),
                 direct_draft=fu_res.get("_direct_draft"),
             )
+
+        # Semantic Anti-Noodling: block semantically duplicate questions (`cosine >= 0.82` or exact match)
+        new_q = str((fu_res.get("followup_card") or {}).get("question") or "").strip()
+        prior_qs = [str(q).strip() for q in (session.asked_questions_json or []) if str(q).strip()]
+        is_duplicate_q = False
+        if new_q and prior_qs:
+            norm_new = re.sub(r"\W+", " ", new_q.lower()).strip()
+            for pq in prior_qs:
+                if norm_new == re.sub(r"\W+", " ", pq.lower()).strip():
+                    is_duplicate_q = True
+                    break
+            if not is_duplicate_q:
+                v_new = await self._embed_text_safe(new_q)
+                if v_new:
+                    for pq in prior_qs:
+                        v_pq = await self._embed_text_safe(pq)
+                        if v_pq and _vec_cosine(v_new, v_pq) >= 0.82:
+                            is_duplicate_q = True
+                            break
+
+        if is_duplicate_q:
+            session.status = "completed"
+            await db.commit()
+            return await self._finish_followup_outcome(
+                db=db,
+                original_goal=original_goal,
+                eff_prompt=eff_prompt,
+                history=history,
+                mem_block=static_dossier,
+                live_ctx=live_ctx,
+                deliverable_kind=session.deliverable_kind or "auto",
+            )
+
+        # Persist the newly asked question & attach explicit `session_id` to `followup_card`
+        if new_q:
+            session.asked_questions_json = [*prior_qs, new_q]
+        session.updated_at = datetime.now(timezone.utc)
+        await db.commit()
+
+        if isinstance(fu_res.get("followup_card"), dict):
+            fu_res["followup_card"]["session_id"] = session.id
+            fu_res["followup_card"]["proactive"] = proactive
         return fu_res
 
     async def _finish_followup_outcome(
@@ -1860,6 +2005,7 @@ class TiaraOrchestrator:
         mem_block: str = "",
         live_ctx: str = "",
         round_num: int = 1,
+        proactive: bool = False,
     ) -> dict[str, Any]:
         """Adaptive Decision-Gap Follow-Up Strategist: identifies remaining genuine decision gaps
         and either asks the single highest-leverage next question (across as many turns as needed)
