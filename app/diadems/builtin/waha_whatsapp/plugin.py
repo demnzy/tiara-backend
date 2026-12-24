@@ -10,7 +10,7 @@ from typing import Any
 import httpx
 from sqlalchemy import select
 
-from app.db.models import MessageLog
+from app.db.models import Contact, DiademConfig, MessageLog
 from app.diadems.base import BaseDiadem, DiademContext, ToolResult, ToolSpec
 
 
@@ -23,15 +23,110 @@ class WAHAWhatsAppDiadem(BaseDiadem):
 
     def _resolve_endpoint(self, endpoint: str, settings: Any) -> tuple[str, str, str]:
         if endpoint == "personal":
-            if not settings.waha_personal_enabled or not settings.waha_personal_url:
-                raise RuntimeError("Personal WAHA endpoint is disabled. Set WAHA_PERSONAL_ENABLED=true and WAHA_PERSONAL_URL.")
-            return settings.waha_personal_url.rstrip("/"), settings.waha_personal_api_key, settings.waha_personal_session
+            if not settings.waha_personal_enabled:
+                raise RuntimeError("Personal WAHA endpoint is disabled. Set WAHA_PERSONAL_ENABLED=true.")
+            # Seamlessly reuse the single paired `waha-tiara` container if no separate personal URL is set
+            url = (settings.waha_personal_url or settings.waha_tiara_url or "").rstrip("/")
+            key = settings.waha_personal_api_key or settings.waha_tiara_api_key or ""
+            sess = settings.waha_personal_session or settings.waha_tiara_session or "default"
+            if not url:
+                raise RuntimeError("No WAHA server URL configured.")
+            return url, key, sess
         return settings.waha_tiara_url.rstrip("/"), settings.waha_tiara_api_key, settings.waha_tiara_session
 
-    def _check_personal_rate_limit(self, max_per_hour: int) -> bool:
+    def _check_personal_rate_limit(self, max_per_hour: int, max_per_day: int = 35) -> tuple[bool, str]:
         now = time.monotonic()
-        self._personal_sent_timestamps = [t for t in self._personal_sent_timestamps if (now - t) < 3600]
-        return len(self._personal_sent_timestamps) < max_per_hour
+        self._personal_sent_timestamps = [t for t in self._personal_sent_timestamps if (now - t) < 86400]
+        last_hour = [t for t in self._personal_sent_timestamps if (now - t) < 3600]
+        if len(last_hour) >= max_per_hour:
+            return False, f"Personal WhatsApp hourly rate limit reached ({max_per_hour}/hr)."
+        if len(self._personal_sent_timestamps) >= max_per_day:
+            return False, f"Personal WhatsApp daily safety cap reached ({max_per_day}/day)."
+        return True, ""
+
+    async def get_runtime_send_policy(self, ctx: DiademContext) -> dict[str, Any]:
+        """Read live Diadem Studio settings (`send_mode`, `vip_draft_contacts`, `max_sends_per_hour`)."""
+        cfg_row = (
+            await ctx.db.execute(select(DiademConfig).where(DiademConfig.name == "waha_whatsapp"))
+        ).scalar_one_or_none()
+        raw_root = dict((cfg_row.settings_json or {}) if cfg_row else {})
+        nested_vals = raw_root.get("values") if isinstance(raw_root.get("values"), dict) else {}
+        nested_cfg = raw_root.get("config_values") if isinstance(raw_root.get("config_values"), dict) else {}
+        raw = {**raw_root, **nested_cfg, **nested_vals}
+        default_mode = "read_only" if ctx.settings.waha_personal_read_only else "escalate_approve"
+        send_mode = str(raw.get("send_mode") or default_mode).strip().lower()
+        if ctx.settings.waha_personal_read_only:
+            send_mode = "read_only"
+        vip_raw = str(raw.get("vip_draft_contacts") or "").strip()
+        vip_list = [v.strip().lower() for v in vip_raw.split(",") if v.strip()]
+        try:
+            max_hr = max(1, min(30, int(raw.get("max_sends_per_hour") or ctx.settings.waha_personal_max_replies_per_hour or 10)))
+        except (TypeError, ValueError):
+            max_hr = 10
+        return {"send_mode": send_mode, "vip_contacts": vip_list, "max_sends_per_hour": max_hr}
+
+    async def resolve_dm_contacts(self, target: str, ctx: DiademContext) -> list[dict[str, str]]:
+        """Resolve a human contact name or phone number to 1-on-1 `@c.us` DM targets (NEVER `@g.us` groups)."""
+        clean = (target or "").strip()
+        if not clean:
+            return []
+        if clean.endswith("@g.us"):
+            return [{"name": clean, "chat_id": clean, "is_group": "true"}]
+        if clean.endswith("@c.us"):
+            return [{"name": clean, "chat_id": clean, "is_group": "false"}]
+        digits = "".join(ch for ch in clean if ch.isdigit())
+        if len(digits) >= 10 and len(digits) >= len(clean) - 4:
+            return [{"name": clean, "chat_id": f"{digits}@c.us", "is_group": "false"}]
+
+        t_low = clean.lower()
+        matches: list[dict[str, str]] = []
+        seen_jids: set[str] = set()
+
+        # 1. Check live WAHA chats overview
+        try:
+            base_url, api_key, session = self._resolve_endpoint("personal", ctx.settings)
+            headers = {"X-Api-Key": api_key} if api_key else {}
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                ov = await client.get(f"{base_url}/api/{session}/chats/overview", params={"limit": 60}, headers=headers)
+                if ov.status_code == 200 and isinstance(ov.json(), list):
+                    for ch in ov.json():
+                        jid = str(ch.get("id") or "")
+                        if not jid or jid.endswith(("@broadcast", "@newsletter")):
+                            continue
+                        name = str(ch.get("name") or jid)
+                        if t_low in name.lower() or t_low in jid.lower():
+                            if jid not in seen_jids:
+                                seen_jids.add(jid)
+                                matches.append({
+                                    "name": name,
+                                    "chat_id": jid,
+                                    "is_group": "true" if jid.endswith("@g.us") else "false",
+                                })
+        except Exception:
+            pass
+
+        # 2. Check Tiara's local Contacts DB
+        try:
+            rows = (await ctx.db.execute(select(Contact))).scalars().all()
+            for c in rows:
+                if t_low in (c.name or "").lower() or t_low in (c.phone_e164 or "").lower():
+                    jid = c.phone_e164 if "@" in c.phone_e164 else f"{''.join(ch for ch in c.phone_e164 if ch.isdigit())}@c.us"
+                    if jid not in seen_jids:
+                        seen_jids.add(jid)
+                        matches.append({
+                            "name": c.name,
+                            "chat_id": jid,
+                            "is_group": "true" if jid.endswith("@g.us") else "false",
+                        })
+        except Exception:
+            pass
+
+        # Prefer exact DM matches over partial matches, and separate groups clearly
+        dm_exact = [m for m in matches if m["is_group"] == "false" and m["name"].lower() == t_low]
+        if dm_exact:
+            return dm_exact
+        dm_matches = [m for m in matches if m["is_group"] == "false"]
+        return dm_matches if dm_matches else matches
 
     async def get_tools(self) -> list[ToolSpec]:
         return [
@@ -173,18 +268,49 @@ class WAHAWhatsAppDiadem(BaseDiadem):
             return await self._send_waha_text("tiara", chat_id, text, ctx, simulate_typing=False)
 
         if tool_name == "send_personal_reply":
-            if ctx.settings.waha_personal_read_only:
+            policy = await self.get_runtime_send_policy(ctx)
+            if policy["send_mode"] == "read_only":
                 return ToolResult(
                     ok=False,
-                    error="Personal WhatsApp is locked in safe Read-Only mode (zero outbound sending). Only inbound profiling & summaries are permitted.",
+                    error="Personal WhatsApp is locked in Read-Only mode (zero outbound sending). Switch Send Mode to `escalate_approve` in Diadem Studio to send approved drafts.",
                 )
-            if not self._check_personal_rate_limit(ctx.settings.waha_personal_max_replies_per_hour):
-                return ToolResult(ok=False, error="Personal WAHA hourly rate limit reached.")
-            chat_id = str(args.get("chat_id", ""))
+            chat_id = str(args.get("chat_id") or args.get("contact_name") or "").strip()
             text = str(args.get("text", "")).strip()
+            if not chat_id or not text:
+                return ToolResult(ok=False, error="Both `chat_id` (or contact name) and `text` are required.")
+            # Hard Safety Lock: Group chats (@g.us) are STRICTLY BLOCKED for outbound sends
+            if chat_id.endswith("@g.us"):
+                return ToolResult(
+                    ok=False,
+                    error="Sending to WhatsApp group chats (@g.us) is strictly blocked by your safety policy.",
+                )
+            if not chat_id.endswith("@c.us"):
+                resolved = await self.resolve_dm_contacts(chat_id, ctx)
+                if not resolved:
+                    return ToolResult(ok=False, error=f"Could not find WhatsApp contact matching '{chat_id}'.")
+                if resolved[0].get("is_group") == "true":
+                    return ToolResult(
+                        ok=False,
+                        error=f"'{resolved[0]['name']}' is a WhatsApp group chat — group sends are strictly blocked.",
+                    )
+                chat_id = resolved[0]["chat_id"]
+
+            ok_rate, rate_err = self._check_personal_rate_limit(policy["max_sends_per_hour"])
+            if not ok_rate:
+                return ToolResult(ok=False, error=rate_err)
+
             res = await self._send_waha_text("personal", chat_id, text, ctx, simulate_typing=True)
             if res.ok:
                 self._personal_sent_timestamps.append(time.monotonic())
+                ctx.db.add(
+                    MessageLog(
+                        channel="waha_personal",
+                        direction="outbound",
+                        sender=ctx.settings.owner_name,
+                        content=f"[To {args.get('contact_name') or chat_id}] {text}",
+                    )
+                )
+                await ctx.db.commit()
             return res
 
         if tool_name == "summarize_inbox":

@@ -427,8 +427,8 @@ def test_auto_live_web_search_readonly_whatsapp_digest_and_signal_sniper(tmp_pat
             json={"args": {"chat_id": "2348011112222", "text": "hi"}},
             headers=headers,
         )
-        assert r_block2.json()["result"]["ok"] is False
-        assert "Read-Only" in r_block2.json()["result"]["error"]
+        # Hard Escalation-First Lock: even under auto_act, WhatsApp sends ALWAYS queue an Approval Card!
+        assert r_block2.json()["status"] == "queued_for_approval"
 
         assert orch._infer_diadem_intent("summarize my whatsapp messages")[0] == "waha_whatsapp"
         # Simulate real WAHA Core SHA-512 HMAC webhook delivering an inbound personal WhatsApp message
@@ -1200,3 +1200,102 @@ def test_proactive_ask_user_dismiss_and_semantic_anti_loop(tmp_path: Path) -> No
         r4 = _sse(client, headers, "Explain PID derivative control briefly")
         assert "followup_card" not in r4
         assert "tool_start" not in r4 or r4["tool_start"].get("diadem") != "followup"
+
+
+def test_whatsapp_escalation_first_group_block_vip_queue_and_edit_strip(tmp_path: Path) -> None:
+    """Verify:
+    1. `send_personal_reply` is ALWAYS hard-locked to Approval Card (never auto-sends even when owner-initiated).
+    2. Group chats (`@g.us`) are strictly blocked both on outbound sends and inbound VIP drafting.
+    3. Editing a WhatsApp Approval Card strips the `WhatsApp to ...:` display header and logs a DPO pair.
+    4. Inbound DM from a VIP contact queues a Draft Approval Card (while non-VIP stays read-only profiled).
+    """
+    import asyncio
+    from app.db.session import get_session_factory
+    from app.diadems.base import ToolResult
+
+    app, _, fake_llm = _make_app(tmp_path)
+    sent_payloads: list[dict] = []
+
+    with TestClient(app) as client:
+        headers = _auth(client)
+        app.state.settings.waha_personal_enabled = True
+        app.state.settings.waha_personal_read_only = False
+
+        waha = app.state.registry.diadems["waha_whatsapp"]
+
+        async def _fake_send(endpoint, chat_id, text, ctx, simulate_typing=False):
+            sent_payloads.append({"endpoint": endpoint, "chat_id": chat_id, "text": text, "typing": simulate_typing})
+            return ToolResult(ok=True, data={"chat_id": chat_id}, summary="Sent via mock WAHA.")
+
+        waha._send_waha_text = _fake_send  # type: ignore[method-assign]
+
+        # Configure VIP contact "Mum" and `send_mode = escalate_approve`
+        r_cfg = client.patch(
+            "/v1/diadems/waha_whatsapp/config",
+            json={
+                "enabled": True,
+                "autonomy_tier": "auto_act",  # Even if someone sets auto_act, WhatsApp send MUST still escalate!
+                "config_values": {"send_mode": "escalate_approve", "vip_draft_contacts": "Mum"},
+            },
+            headers=headers,
+        )
+        assert r_cfg.status_code == 200
+
+        async def _run_checks():
+            async with get_session_factory()() as db:
+                orch = app.state.orchestrator
+                ctx = orch._make_ctx(db)
+
+                # 1. Owner-initiated send MUST queue Approval Card (0 sent!)
+                out1 = await app.state.registry.execute_with_policy(
+                    full_tool_name="waha_whatsapp.send_personal_reply",
+                    args={"chat_id": "2348011112222@c.us", "contact_name": "David", "text": "On my way bro"},
+                    ctx=ctx,
+                    draft_text="WhatsApp to David (2348011112222@c.us):\n\nOn my way bro",
+                    is_owner_initiated=True,
+                )
+                assert out1["status"] == "queued_for_approval"
+                assert len(sent_payloads) == 0
+
+                # 2. Group chat (`@g.us`) MUST be strictly blocked even on direct execute_tool!
+                grp_res = await waha.execute_tool(
+                    "send_personal_reply",
+                    {"chat_id": "120363999999@g.us", "text": "Hello group"},
+                    ctx,
+                )
+                assert grp_res.ok is False
+                assert "group" in (grp_res.error or "").lower()
+                assert len(sent_payloads) == 0
+
+                # 3. Inbound DM from non-VIP stays read-only; inbound DM from VIP "Mum" queues Draft Approval Card!
+                non_vip = await orch.handle_external_contact_message(
+                    db=db, sender_phone="2348099998888@c.us", sender_name="Random Guy", text="yo", channel="waha_personal"
+                )
+                assert non_vip["mode"] == "read_only_profiled"
+
+                fake_llm.next_reply = "I'm doing great Mum, I'll call you this evening!"
+                vip = await orch.handle_external_contact_message(
+                    db=db, sender_phone="2348055556666@c.us", sender_name="Mum", text="How are you son?", channel="waha_personal"
+                )
+                assert vip["mode"] == "vip_draft_queued"
+                assert vip["policy_outcome"]["status"] == "queued_for_approval"
+                assert len(sent_payloads) == 0
+                return out1["approval_id"]
+
+        approval_id = asyncio.run(_run_checks())
+
+        # 4. Inline edit + approve strips the "WhatsApp to David ...:\n\n" header and logs DPO!
+        r_res = client.post(
+            f"/v1/approvals/{approval_id}/resolve",
+            json={
+                "action": "approve",
+                "edited_text": "WhatsApp to David (2348011112222@c.us):\n\nGive me 10 mins, almost there",
+            },
+            headers=headers,
+        )
+        assert r_res.status_code == 200
+        assert r_res.json()["dpo_pair_logged"] is True
+        assert len(sent_payloads) == 1
+        assert sent_payloads[0]["chat_id"] == "2348011112222@c.us"
+        assert sent_payloads[0]["text"] == "Give me 10 mins, almost there"
+        assert "WhatsApp to" not in sent_payloads[0]["text"]

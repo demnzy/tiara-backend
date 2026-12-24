@@ -723,6 +723,7 @@ class DiademRegistry:
             confidence=confidence,
             contact=contact,
             is_owner_initiated=is_owner_initiated,
+            tool_name=full_tool_name,
         )
 
         if decision.tier == AutonomyTier.AUTO_ACT:

@@ -186,7 +186,10 @@ def _format_approval_draft(tool_name: str, args: dict[str, Any]) -> str:
     if tool_name == "delete_task":
         return f"Delete task: {args.get('task_id', '(unknown)')}"
     if tool_name == "send_personal_reply":
-        return f"WhatsApp reply to {args.get('chat_id', '')}:\n\n{args.get('text', '')}"
+        who = args.get("contact_name") or args.get("chat_id") or ""
+        jid = args.get("chat_id") or ""
+        label = f"{who} ({jid})" if (args.get("contact_name") and jid and who != jid) else who
+        return f"WhatsApp to {label}:\n\n{args.get('text', '')}"
     return str(args.get("body") or args.get("text") or json.dumps(args, ensure_ascii=False))
 
 TOOL_ROUTER_SYSTEM_PROMPT = (
@@ -443,12 +446,19 @@ class TiaraOrchestrator:
         ):
             return "google_calendar", cleaned
 
-        # 6b. Read-Only Personal WhatsApp Digest intent
-        if "waha_whatsapp" in self.registry.diadems and re.search(
-            r"\b(summarize\s+my\s+whatsapp|whatsapp\s+(?:summary|digest|messages?|inbox)|any\s+urgent\s+whatsapp)\b",
-            low,
-        ):
-            return "waha_whatsapp", "summarize_inbox"
+        # 6b. Personal WhatsApp Digest OR Escalation-First Send/Reply intent
+        if "waha_whatsapp" in self.registry.diadems:
+            if re.search(
+                r"\b(summarize\s+my\s+whatsapp|whatsapp\s+(?:summary|digest|messages?|inbox)|any\s+urgent\s+whatsapp)\b",
+                low,
+            ):
+                return "waha_whatsapp", "summarize_inbox"
+            if re.search(
+                r"\b((?:message|text|tell|send\s+(?:a\s+)?whatsapp(?:\s+message)?\s+to|reply\s+to)\s+.+\s+on\s+whatsapp|"
+                r"whatsapp\s+(?:message|text|reply\s+to)\s+\S+)\b",
+                low,
+            ):
+                return "waha_whatsapp", cleaned
 
         # 6c. Signal Sniper 24/7 Watch intent
         if "signal_sniper" in self.registry.diadems and re.search(
@@ -2463,7 +2473,9 @@ class TiaraOrchestrator:
         text: str,
         channel: str = "waha_personal",
     ) -> dict[str, Any]:
-        """Handle an inbound external message (personal WhatsApp): draft in `tobi-voice` & apply 3-Tier Policy."""
+        """Handle an inbound external WhatsApp message:
+        - Group chats (`@g.us`) and non-VIP contacts are strictly read-only profiled (zero drafts/sends).
+        - Allowlisted / VIP 1-on-1 DMs queue an editable Draft Approval Card in Inbox (NEVER auto-sent)."""
         res = await db.execute(select(Contact).where(Contact.phone_e164 == sender_phone))
         contact = res.scalar_one_or_none()
         if contact is None:
@@ -2475,8 +2487,28 @@ class TiaraOrchestrator:
         db.add(MessageLog(contact_id=contact.id, channel=channel, direction="inbound", sender=contact.name, content=text))
         await db.commit()
 
-        # Safe Read-Only Listen Mode: profile & store inbound messages ONLY — never draft or send!
-        if channel == "waha_personal" and self.settings.waha_personal_read_only:
+        # Hard Group-Chat Safety Lock: NEVER draft or send to WhatsApp groups (`@g.us`) or broadcasts
+        if sender_phone.endswith(("@g.us", "@broadcast", "@newsletter")):
+            return {"contact": contact.name, "mode": "group_read_only_profiled", "logged": True}
+
+        ctx = self._make_ctx(db)
+        waha = self.registry.diadems.get("waha_whatsapp")
+        send_mode = "read_only" if self.settings.waha_personal_read_only else "escalate_approve"
+        vip_contacts: list[str] = []
+        if waha is not None and hasattr(waha, "get_runtime_send_policy"):
+            pol = await waha.get_runtime_send_policy(ctx)
+            send_mode = pol.get("send_mode", send_mode)
+            vip_contacts = list(pol.get("vip_contacts") or [])
+
+        if channel == "waha_personal" and send_mode == "read_only":
+            return {"contact": contact.name, "mode": "read_only_profiled", "logged": True}
+
+        # Only queue Inbox Draft Approval Cards for explicitly allowlisted / VIP contacts!
+        is_vip = bool(contact.allowlisted) or any(
+            v in (contact.name or "").lower() or v in (sender_phone or "").lower()
+            for v in vip_contacts
+        )
+        if channel == "waha_personal" and not is_vip:
             return {"contact": contact.name, "mode": "read_only_profiled", "logged": True}
 
         mem_block = await self.memory.build_context_block(db, query=text, contact_id=contact.id)
@@ -2489,15 +2521,16 @@ class TiaraOrchestrator:
         )
         prompt_msgs = [{"role": "system", "content": proxy_sys}, {"role": "user", "content": text}]
         draft_reply = await self.llm.chat(messages=prompt_msgs, role="voice", temperature=0.45, max_tokens=200)
+        args = {"chat_id": sender_phone, "contact_name": contact.name, "text": draft_reply}
 
         outcome = await self.registry.execute_with_policy(
             full_tool_name="waha_whatsapp.send_personal_reply",
-            args={"chat_id": sender_phone, "text": draft_reply},
-            ctx=self._make_ctx(db),
-            draft_text=draft_reply,
+            args=args,
+            ctx=ctx,
+            draft_text=_format_approval_draft("send_personal_reply", args),
             context_messages=prompt_msgs,
             confidence=0.88,
             contact=contact,
             is_owner_initiated=False,
         )
-        return {"contact": contact.name, "draft_reply": draft_reply, "policy_outcome": outcome}
+        return {"contact": contact.name, "mode": "vip_draft_queued", "draft_reply": draft_reply, "policy_outcome": outcome}

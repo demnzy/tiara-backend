@@ -48,7 +48,22 @@ class AutonomyPolicyEngine:
         confidence: float = 0.90,
         contact: Contact | None = None,
         is_owner_initiated: bool = True,
+        tool_name: str = "",
     ) -> PolicyDecision:
+        # 0. Hard Escalation-First Lock: Personal WhatsApp sends can NEVER auto-act without owner Approval Card tap!
+        if tool_name in ("send_personal_reply", "waha_whatsapp.send_personal_reply"):
+            if content_text and _HARD_ESCALATE_RE.search(content_text):
+                return PolicyDecision(
+                    tier=AutonomyTier.ESCALATE,
+                    reason="Mandatory Tier 3 WhatsApp escalation: sensitive/financial keyword detected.",
+                    confidence=0.99,
+                )
+            return PolicyDecision(
+                tier=AutonomyTier.DRAFT_APPROVE,
+                reason="WhatsApp send privileges are hard-locked to Escalate & Approve (never auto-send).",
+                confidence=confidence,
+            )
+
         # 1. Hard escalation keywords ALWAYS trigger Tier 3 on non-owner external triggers
         if not is_owner_initiated and content_text and _HARD_ESCALATE_RE.search(content_text):
             return PolicyDecision(
@@ -184,6 +199,15 @@ class AutonomyPolicyEngine:
                         updated_args["subject"] = hline.split(":", 1)[1].strip()
                 if body_part.strip():
                     updated_args["body"] = body_part.strip()
+            elif item.tool_name == "send_personal_reply":
+                # Strip the display header ("WhatsApp to <Name> (<JID>):\n\n") so only clean message text is sent!
+                clean_wa_body = final_text
+                if re.match(r"(?i)^whatsapp\s+(?:reply\s+)?to\s+.+?:\s*\n\n", final_text):
+                    clean_wa_body = final_text.split("\n\n", 1)[1].strip()
+                elif re.match(r"(?i)^whatsapp\s+(?:reply\s+)?to\s+.+?:\s*\n", final_text):
+                    clean_wa_body = final_text.split("\n", 1)[1].strip()
+                updated_args["text"] = clean_wa_body
+                final_text = clean_wa_body
             else:
                 for text_key in ("text", "body", "message", "reply_text"):
                     if text_key in updated_args:
