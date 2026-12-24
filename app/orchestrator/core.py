@@ -120,6 +120,7 @@ def _sanitize_and_ground_reply(reply: str) -> str:
     out = re.sub(r"(?i)\bI founded BuildHub\b", "You founded BuildHub", out)
     out = re.sub(r"(?i)\bI built ARES-MAP\b", "You built ARES-MAP", out)
     out = re.sub(r"(?i)\bI am currently building Project Tiara\b", "You are currently building Project Tiara", out)
+    out = re.sub(r"(?i)\bHere are (?:all )?my (tasks|notes|emails|events|watches)\b", r"Here are your \1", out)
     return out.strip()
 
 
