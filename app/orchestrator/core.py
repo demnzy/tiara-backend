@@ -219,29 +219,50 @@ class TiaraOrchestrator:
 
     @staticmethod
     def _is_active_followup_continuation(cleaned: str, history: list[dict[str, str]] | None) -> bool:
-        """Detect when the user is typing a free-form natural-language answer during an active `/followup` interview."""
+        """Detect when the user is typing a free-form answer directly to an IMMEDIATELY active `/followup` question.
+        Never hijacks greetings, cancel/exit phrases, or normal chat turns after an old `/followup`."""
         if not history or len(history) < 2 or cleaned.startswith("/"):
             return False
+        # Never hijack greetings, chitchat, or explicit exit/cancel phrases into `/followup`
+        if re.match(
+            r"(?i)^(?:hi|hey|hello|yo|sup|good\s+(?:morning|afternoon|evening)|"
+            r"thanks?|thank\s+you|ok(?:ay)?|cool|nice|cancel|stop|exit|never\s*mind|forget\s+it)\b",
+            cleaned,
+        ):
+            return False
+
+        # The very last message in history must be a concise assistant follow-up question (not a long normal reply)
+        last_msg = history[-1]
+        if last_msg.get("role") != "assistant":
+            return False
+        last_assistant = str(last_msg.get("content", "")).strip()
+        if not last_assistant or "?" not in last_assistant or len(last_assistant) > 360:
+            return False
+        if "Drafted a **" in last_assistant:
+            return False
+
         fu_re = re.compile(r"(?i)^/(?:followup|follow_up)\b")
-        plan_done_re = re.compile(r"(?i)(?:Drafted a \*\*\d+-step plan\*\*|^/(?:plan|briefing|dump|notes?|tasks?|email|calendar|whatsapp|sniper|search)\b)")
-        saw_followup_root = False
-        for msg in reversed(history):
+        # Walk strictly contiguous recent Q&A pairs (at most 5 turns back):
+        # Every assistant message inside an active interview is a short question ending with `?`.
+        # If any assistant message in between was a normal non-question reply, the old interview ended!
+        non_fu_user_turns = 0
+        for msg in reversed(history[-10:]):
             role = msg.get("role", "")
             content = str(msg.get("content", "")).strip()
             if not content:
                 continue
-            if plan_done_re.search(content):
-                return False
-            if role == "user" and fu_re.match(content):
-                saw_followup_root = True
-                break
-        if not saw_followup_root:
-            return False
-        last_assistant = next(
-            (str(m.get("content", "")).strip() for m in reversed(history) if m.get("role") == "assistant" and str(m.get("content", "")).strip()),
-            "",
-        )
-        return "?" in last_assistant and "Drafted a **" not in last_assistant
+            if role == "assistant":
+                if "?" not in content or "Drafted a **" in content or len(content) > 360:
+                    return False
+            elif role == "user":
+                if fu_re.match(content):
+                    return True
+                if content.startswith("/"):
+                    return False
+                non_fu_user_turns += 1
+                if non_fu_user_turns > 3:
+                    return False
+        return False
 
     def _extract_followup_session(
         self,
@@ -1808,8 +1829,8 @@ class TiaraOrchestrator:
                     ],
                     role="agent",
                     temperature=0.35,
-                    max_tokens=520,
-                    think=True,
+                    max_tokens=480,
+                    think=False,
                     allow_teacher=True,
                 )
                 reply = _sanitize_and_ground_reply(reply)
@@ -1894,9 +1915,9 @@ class TiaraOrchestrator:
                 messages=msgs,
                 role="agent",
                 temperature=0.25,
-                max_tokens=340,
+                max_tokens=300,
                 json_mode=True,
-                think=True,
+                think=False,
                 allow_teacher=True,
             )
             parsed = json.loads(raw)
@@ -2017,9 +2038,9 @@ class TiaraOrchestrator:
                     messages=msgs,
                     role="agent",
                     temperature=0.22,
-                    max_tokens=480,
+                    max_tokens=420,
                     json_mode=True,
-                    think=True,
+                    think=False,
                     allow_teacher=True,
                 )
                 try:

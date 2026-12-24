@@ -180,12 +180,13 @@ async def recent_chat_messages(
     _owner: str = Depends(require_owner),
     db: AsyncSession = Depends(get_db),
 ):
-    """Return recent owner inbound/outbound MessageLog rows so mobile clients can recover replies after app-switch socket drops."""
+    """Return recent owner inbound/outbound MessageLog rows ordered by created_at so mobile clients can recover replies after app-switch socket drops."""
     capped = max(1, min(limit, 40))
+    owner_channels = ("flutter_app", "voice_api", "api", "chrome_ext", "android_overlay")
     stmt = (
         select(MessageLog)
-        .where(MessageLog.contact_id.is_(None))
-        .order_by(MessageLog.id.desc())
+        .where(MessageLog.contact_id.is_(None), MessageLog.channel.in_(owner_channels))
+        .order_by(MessageLog.created_at.desc())
         .limit(capped)
     )
     rows = list(reversed((await db.execute(stmt)).scalars().all()))

@@ -1117,3 +1117,16 @@ def test_adaptive_multiturn_followup_beyond_two_turns_and_freetext_reply(tmp_pat
         recent = client.get("/v1/chat/recent?limit=4", headers=headers)
         assert recent.status_code == 200
         assert any("Project Tiara" in m["content"] and m["direction"] == "outbound" for m in recent.json())
+
+        # Regression guard: a casual greeting ("hello titi") must NEVER be hijacked into `/followup`
+        r_greet = _sse(
+            client,
+            headers,
+            "hello titi",
+            [
+                {"role": "user", "content": goal},
+                {"role": "assistant", "content": "Which narrative angle do you want to lead with?"},
+            ],
+        )
+        assert "followup_card" not in r_greet
+        assert "tool_start" not in r_greet or r_greet["tool_start"].get("diadem") != "followup"
