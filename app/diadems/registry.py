@@ -640,18 +640,23 @@ class DiademRegistry:
             return top_name
         return None
 
-    async def retrieve_relevant_tools(
+    async def retrieve_relevant_tool_specs(
         self,
         query: str,
         embedder: Any,
         *,
-        top_k: int = 4,
+        top_k: int = 8,
         diadem_filter: str | None = None,
-    ) -> list[dict[str, Any]]:
-        """Semantic + lexical tool retriever returning OpenAI/Ollama `tools` schemas for top-K Diadem tools."""
+        exclude_diadems: set[str] | None = None,
+    ) -> list[ToolSpec]:
+        """Cached semantic + lexical Top-K tool retriever across all enabled Diadems.
+        Automatically includes companion Read-Before-Write tools (e.g. `search_contacts` with `send_personal_reply`,
+        `list_events` with `create_event`) so an 8B ReAct agent always has the verification tools it needs."""
         all_tools = await self.list_active_tools()
         if diadem_filter:
             all_tools = [t for t in all_tools if t.diadem_name == diadem_filter]
+        if exclude_diadems:
+            all_tools = [t for t in all_tools if t.diadem_name not in exclude_diadems]
         if not all_tools:
             return []
 
@@ -663,16 +668,65 @@ class DiademRegistry:
             nb = math.sqrt(sum(y * y for y in b)) or 1.0
             return dot / (na * nb)
 
+        cache: dict[str, list[float]] = getattr(self, "_tool_vec_cache", {})
         q_low = query.lower()
+        q_tokens = set(re.findall(r"[a-z]{3,}", q_low))
         q_emb = embedder.embed(query)
         scored: list[tuple[float, ToolSpec]] = []
+        by_full: dict[str, ToolSpec] = {t.full_name: t for t in all_tools}
+
         for tool in all_tools:
-            doc = f"{tool.diadem_name} {tool.name} {tool.description}"
-            sim = _cos(q_emb, embedder.embed(doc))
-            kw_bonus = 0.25 if any(tok in doc.lower() for tok in re.findall(r"[a-z]{3,}", q_low)) else 0.0
+            key = tool.full_name
+            vec = cache.get(key)
+            doc = f"{tool.diadem_name.replace('_', ' ')} {tool.name.replace('_', ' ')} {tool.description}"
+            if vec is None:
+                vec = embedder.embed(doc)
+                cache[key] = vec
+            sim = _cos(q_emb, vec)
+            doc_low = doc.lower()
+            hits = sum(1 for tok in q_tokens if tok in doc_low)
+            kw_bonus = min(0.35, 0.14 * hits)
             scored.append((sim + kw_bonus, tool))
+
+        self._tool_vec_cache = cache
         scored.sort(key=lambda x: x[0], reverse=True)
-        chosen = [t for _, t in scored[:top_k]]
+        chosen: list[ToolSpec] = [t for _, t in scored[:top_k]]
+        chosen_names = {t.full_name for t in chosen}
+
+        # Companion Read-Before-Write pairing so the ReAct agent can always verify before mutating
+        companions: dict[str, list[str]] = {
+            "waha_whatsapp.send_personal_reply": ["waha_whatsapp.search_contacts", "waha_whatsapp.read_chat_history"],
+            "google_calendar.create_event": ["google_calendar.list_events"],
+            "google_calendar.update_event": ["google_calendar.list_events"],
+            "google_calendar.delete_event": ["google_calendar.list_events"],
+            "email.reply_to_email": ["email.list_unread", "email.search_emails"],
+            "tasks_calendar.update_task": ["tasks_calendar.list_tasks"],
+            "tasks_calendar.complete_task": ["tasks_calendar.list_tasks"],
+            "notetaker.delete_note": ["notetaker.search_notes"],
+        }
+        for name in list(chosen_names):
+            for comp in companions.get(name, ()):
+                if comp not in chosen_names and comp in by_full:
+                    chosen.append(by_full[comp])
+                    chosen_names.add(comp)
+
+        return chosen[: max(top_k + 2, 10)]
+
+    async def retrieve_relevant_tools(
+        self,
+        query: str,
+        embedder: Any,
+        *,
+        top_k: int = 4,
+        diadem_filter: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Semantic + lexical tool retriever returning OpenAI/Ollama `tools` schemas for top-K Diadem tools."""
+        chosen = await self.retrieve_relevant_tool_specs(
+            query=query,
+            embedder=embedder,
+            top_k=top_k,
+            diadem_filter=diadem_filter,
+        )
         return [
             {
                 "type": "function",

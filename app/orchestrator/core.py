@@ -20,6 +20,7 @@ from app.diadems.registry import DiademRegistry
 from app.events.bus import EventBus
 from app.llm.client import DualModelClient
 from app.memory.service import MemoryService, _EXPLICIT_TEACH_RE, is_question_or_command
+from app.orchestrator.agent_loop import TiaraAgentLoop, should_use_agent_loop
 
 _APPROVAL_CMD_RE = re.compile(
     r"(?i)^(approve|reject|edit)\s+([a-f0-9]{6})(?:[:\s]+(.+))?$"
@@ -230,6 +231,14 @@ class TiaraOrchestrator:
         self.registry = registry
         self.event_bus = event_bus
         self.settings = settings or get_settings()
+        self.agent_loop = TiaraAgentLoop(
+            llm=self.llm,
+            memory=self.memory,
+            registry=self.registry,
+            settings=self.settings,
+            format_approval_draft=_format_approval_draft,
+            sanitize_reply=_sanitize_and_ground_reply,
+        )
 
     def _extract_slash_diadem(self, text: str, active_diadem: str | None = None) -> tuple[str | None, str]:
         """Detect a `/diadem` mention anywhere in the sentence (start or mid-sentence) without matching URLs."""
@@ -619,7 +628,8 @@ class TiaraOrchestrator:
         await db.commit()
 
         # 0. Explicit `/slash` Diadem invocation -> structural/retry inference -> stateful FollowUpSession -> semantic router
-        slash_diadem, slash_body = self._extract_slash_diadem(cleaned, active_diadem)
+        explicit_slash, slash_body = self._extract_slash_diadem(cleaned, active_diadem)
+        slash_diadem = explicit_slash
         is_quoted_or_draft = (
             cleaned.startswith(">")
             or bool(_CONVERSATIONAL_DRAFT_RE.search(cleaned))
@@ -807,11 +817,32 @@ class TiaraOrchestrator:
             except (LookupError, ValueError) as exc:
                 return {"reply": str(exc), "tool_result": None}
 
-        # 2. Route through `tiara-agent` [MODE: tool_router] ONLY when not a pure question
-        #    (cuts CPU inference latency in half on normal Q&A!)
+        # 2. Multi-Step ReAct Agent Loop v2 for actionable cross-Diadem requests (skip explicit memory-teach statements)
         tool_result: dict[str, Any] | None = None
         learned_fact_key: str | None = None
         acted_diadem: str | None = None
+
+        if (
+            not _EXPLICIT_TEACH_RE.match(cleaned)
+            and should_use_agent_loop(
+                cleaned,
+                scoped_diadem=explicit_slash,
+                surface_context=surface_context,
+                is_quoted_or_draft=is_quoted_or_draft,
+            )
+        ):
+            agent_res = await self.agent_loop.run(
+                db=db,
+                user_goal=cleaned,
+                ctx=ctx,
+                history=history,
+                scoped_diadem=explicit_slash,
+            )
+            db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=agent_res["reply"]))
+            await db.commit()
+            return agent_res
+
+        # 2b. Route through `tiara-agent` [MODE: tool_router] ONLY for explicit memory-teach statements
 
         if channel == "api" and not is_question_or_command(cleaned) and _EXPLICIT_TEACH_RE.match(cleaned):
             try:
@@ -1426,6 +1457,26 @@ class TiaraOrchestrator:
         # Instant deterministic fast-paths (0ms LLM wait) for unambiguous commands:
         # 1) `/briefing`, 2) `/dump` Brain Dump Orchestrator, 3) explicit `/notes Title: Body`, 4) direct `/tasks ...`
         if scoped_diadem == "__followup__":
+            # Stream native Agent Loop v2 resume directly when resuming an `ask_user` interrupt
+            if active_fu_session is not None and active_fu_session.deliverable_kind == "agent_loop":
+                ans_clean = re.sub(r"(?i)^/(?:followup|follow_up)\b\s*", "", cleaned).strip()
+                ans_clean = re.sub(r"(?i)^(?:my\s+answer(?:\s+is)?|answer)\s*:\s*", "", ans_clean).strip()
+                final_payload: dict[str, Any] | None = None
+                async for ev in self.agent_loop.run_stream(
+                    db=db,
+                    user_goal=active_fu_session.goal,
+                    ctx=ctx,
+                    history=history,
+                    resume_session=active_fu_session,
+                    user_answer=ans_clean,
+                ):
+                    if ev.get("type") == "done":
+                        final_payload = {k: v for k, v in ev.items() if k != "type"}
+                        db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=final_payload["reply"]))
+                        await db.commit()
+                    yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                return
+
             yield f"data: {json.dumps({'type': 'tool_start', 'diadem': 'followup', 'tool': 'clarify'}, ensure_ascii=False)}\n\n"
             res = await self._run_followup_turn(
                 db=db,
@@ -1551,7 +1602,7 @@ class TiaraOrchestrator:
         if (
             scoped_diadem == "tasks_calendar"
             and user_prompt
-            and not re.search(r"\b(subtasks?|break\s+down|search|find|sync|google\s+calendar|recurring|every\s+(?:day|week|month))\b", user_prompt, re.IGNORECASE)
+            and not re.search(r"\b(subtasks?|break\s+down|search|find|sync|google\s+calendar|recurring|every\s+(?:day|week|month)|list\s+all|show\s+all|check\s+priorities)\b", user_prompt, re.IGNORECASE)
         ):
             outcome, reply = await self._handle_task_workspace_command(db, user_prompt, ctx)
             entity = (outcome.get("result") or {}).get("data") if isinstance(outcome.get("result"), dict) else {}
@@ -1577,6 +1628,31 @@ class TiaraOrchestrator:
             if ui_card:
                 yield f"data: {json.dumps({'type': 'tool_result', 'ui_card': ui_card}, ensure_ascii=False)}\n\n"
             yield f"data: {json.dumps({'type': 'done', 'reply': reply, 'learned_fact_key': None, 'diadem_action': diadem_action, 'ui_card': ui_card}, ensure_ascii=False)}\n\n"
+            return
+
+        # Multi-Step ReAct Agent Loop v2: handles scoped Diadems AND cross-Diadem actionable workflows
+        # with Read-Before-Write verification, live SSE progress, and resumable `ask_user` interrupts!
+        explicit_only = self._extract_slash_diadem(cleaned, active_diadem)[0]
+        if (
+            not _EXPLICIT_TEACH_RE.match(cleaned)
+            and should_use_agent_loop(
+                cleaned,
+                scoped_diadem=scoped_diadem,
+                surface_context=surface_context,
+                is_quoted_or_draft=is_quoted_or_draft,
+            )
+        ):
+            async for ev in self.agent_loop.run_stream(
+                db=db,
+                user_goal=user_prompt if explicit_only else cleaned,
+                ctx=ctx,
+                history=history,
+                scoped_diadem=explicit_only,
+            ):
+                if ev.get("type") == "done":
+                    db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=ev.get("reply", "")))
+                    await db.commit()
+                yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
             return
 
         # KV-Prefix-Cache-friendly context split:
@@ -2149,6 +2225,18 @@ class TiaraOrchestrator:
         ans_prefix_re = re.compile(r"(?i)^(?:selected|answer)\s*:\s*")
         fu_prefix_re = re.compile(r"(?i)^/(?:followup|follow_up)\b\s*")
         raw_body = (extracted_prompt if extracted_prompt is not None else fu_prefix_re.sub("", cleaned)).strip()
+
+        # Fast structured resume for Agent Loop v2 `ask_user` interrupts!
+        if session is not None and session.deliverable_kind == "agent_loop":
+            answer = ans_prefix_re.sub("", raw_body).strip()
+            return await self.agent_loop.run(
+                db=db,
+                user_goal=session.goal,
+                ctx=ctx,
+                history=history,
+                resume_session=session,
+                user_answer=answer,
+            )
 
         # Fast structured resume for interactive messaging Follow-Up sessions!
         if session is not None and session.deliverable_kind in (

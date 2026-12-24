@@ -1,0 +1,852 @@
+"""Tiara Agent Loop v2: 100% Local Multi-Step ReAct Engine with Read-Before-Write,
+Top-K Semantic Tool Pruning, Policy-Native Execution, and Resumable `ask_user` Interrupts.
+
+Designed specifically for local 8B models (`tiara-agent-v6-8b`) on CPU-only EC2:
+- `think=False` (`reasoning_effort: "none"`) on every tool-decision turn for fast, crisp JSON.
+- Compact 1-line tool signatures (~8 relevant tools + `ask_user` + `respond`) via cached `fastembed`.
+- Multi-step Read -> Verify -> Ask -> Act loop (up to 5 steps per turn) with scratchpad observations.
+- Hard Python Read-Before-Write & Safety Guards (WhatsApp contact resolution + `@g.us` block,
+  Email address check, Google Calendar overlap check, Escalation-First Approval Cards).
+- Full scratchpad persistence inside `FollowUpSession` (`deliverable_kind="agent_loop"`) so
+  mid-loop `ask_user` pauses and resumes with exact prior tool observations once Tobi answers.
+"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from datetime import datetime, timezone
+import json
+import math
+import re
+from typing import Any, Callable
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import Settings
+from app.db.models import Contact, FollowUpSession
+from app.diadems.base import DiademContext, ToolSpec
+from app.diadems.registry import DiademRegistry
+from app.llm.client import DualModelClient
+from app.memory.service import MemoryService
+
+MAX_REACT_STEPS = 5
+MAX_AGENT_ASK_ROUNDS = 4
+
+_READ_PREFIXES = (
+    "list_",
+    "get_",
+    "search_",
+    "check_",
+    "fetch_",
+    "compile_",
+    "summarize_",
+    "read_",
+    "web_search",
+    "draft_reply_suggestion",
+)
+
+_UI_WORKSPACES: dict[str, str] = {
+    "tasks_calendar": "Tasks & Deadlines",
+    "notetaker": "Notetaker & Vault",
+}
+
+_ACTIONABLE_AGENT_RE = re.compile(
+    r"(?i)\b("
+    r"remind\s+me|add\s+(?:a\s+)?task|create\s+(?:a\s+)?task|new\s+task|my\s+tasks|list\s+tasks|complete\s+task|mark\s+.+\s+done|delete\s+task|"
+    r"save\s+.+\s+note|take\s+a\s+note|make\s+a\s+note|create\s+a\s+note|search\s+(?:my\s+)?notes|find\s+(?:my\s+)?notes|my\s+vault|"
+    r"unread\s+emails?|check\s+(?:my\s+)?(?:email|emails|inbox)|search\s+(?:my\s+)?emails?|send\s+(?:an?\s+)?email|email\s+\S+|reply\s+to\s+email|"
+    r"on\s+my\s+calendar|google\s+calendar|check\s+(?:my\s+)?schedule|am\s+i\s+free|schedule\s+(?:a|an|my)\s+|create\s+(?:a|an)\s+(?:event|meeting)|book\s+(?:a|an)\s+|"
+    r"wh?a+t?s?a+p+p?|message\s+\S+|text\s+\S+|dm\s+\S+|send\s+(?:a\s+)?message|"
+    r"search\s+(?:the\s+)?(?:web|online|google)|look\s+up\s+online|web\s+search|research\s+|latest\s+news|exchange\s+rate|weather\s+in|"
+    r"watch\s+https?://|monitor\s+https?://|signal\s+sniper|my\s+watches"
+    r")\b"
+)
+
+_PURE_MEMORY_QUERY_RE = re.compile(
+    r"(?i)^(?:what(?:'s|\s+is|\s+are)|who\s+am|tell\s+me\s+about)\s+(?:my\s+)?(?:cgpa|gpa|profile|bio|rank|school|university|name|background|projects?)\b"
+)
+
+_GREETING_ONLY_RE = re.compile(
+    r"(?i)^(?:hi|hey|hello|yo|sup|good\s+(?:morning|afternoon|evening)|thanks?|thank\s+you|ok(?:ay)?|cool|nice)(?:\s+[a-z]{1,12}){0,2}[!.?]*$"
+)
+
+
+def _vec_cosine(a: list[float] | None, b: list[float] | None) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    return (dot / (na * nb)) if (na > 0.0 and nb > 0.0) else 0.0
+
+
+def _is_read_tool(tool_name: str) -> bool:
+    return tool_name.startswith(_READ_PREFIXES) or tool_name in ("web_search", "draft_reply_suggestion")
+
+
+def _compact_tool_catalog(tools: list[ToolSpec]) -> str:
+    """Render compact 1-line tool signatures optimized for 8B JSON tool calling."""
+    lines: list[str] = []
+    for t in tools:
+        schema = t.input_schema if isinstance(t.input_schema, dict) else {}
+        props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+        req = set(schema.get("required") or [])
+        arg_parts: list[str] = []
+        for k in list(props.keys())[:6]:
+            star = "*" if k in req else ""
+            arg_parts.append(f"{k}{star}")
+        sig = f"{t.full_name}({', '.join(arg_parts)})"
+        tag = "READ" if _is_read_tool(t.name) else ("APPROVAL" if t.default_tier != "auto_act" else "ACT")
+        desc = " ".join((t.description or "").split())[:130]
+        lines.append(f"- {sig} [{tag}]: {desc}")
+    return "\n".join(lines)
+
+
+def _parse_react_step(raw: str, available_tools: list[ToolSpec]) -> dict[str, Any]:
+    """Parse and normalize a ReAct JSON decision from an 8B model with resilient salvage."""
+    text = (raw or "").strip()
+    if not text:
+        return {"action": "respond", "reply": ""}
+
+    # Strip ```json ... ``` fences if present
+    fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", text, re.IGNORECASE)
+    if fence:
+        text = fence.group(1).strip()
+
+    parsed: dict[str, Any] | None = None
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict):
+            parsed = obj
+    except json.JSONDecodeError:
+        # Try extracting first balanced JSON object
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end > start:
+            try:
+                obj = json.loads(text[start : end + 1])
+                if isinstance(obj, dict):
+                    parsed = obj
+            except json.JSONDecodeError:
+                parsed = None
+
+    if parsed is None:
+        return {"action": "respond", "reply": text}
+
+    action = str(parsed.get("action") or "").strip().lower()
+    if not action:
+        if parsed.get("tool"):
+            action = "tool"
+        elif parsed.get("question"):
+            action = "ask_user"
+        elif parsed.get("reply") or parsed.get("answer") or parsed.get("message"):
+            action = "respond"
+        else:
+            action = "respond"
+
+    if action in ("call", "tool_call", "use_tool", "execute"):
+        action = "tool"
+    elif action in ("ask", "clarify", "followup", "follow_up"):
+        action = "ask_user"
+    elif action in ("finish", "final", "answer", "reply"):
+        action = "respond"
+
+    if action == "tool":
+        raw_tool = str(parsed.get("tool") or parsed.get("tool_name") or "").strip().replace("__", ".", 1)
+        if raw_tool.lower() in ("", "none", "null"):
+            reply = str(parsed.get("reply") or parsed.get("answer") or parsed.get("message") or "").strip()
+            return {"action": "respond", "reply": reply}
+        args = parsed.get("args") if isinstance(parsed.get("args"), dict) else {}
+        # Resolve unqualified tool name against available tools
+        if raw_tool and "." not in raw_tool:
+            for spec in available_tools:
+                if spec.name == raw_tool:
+                    raw_tool = spec.full_name
+                    break
+        return {
+            "action": "tool",
+            "tool": raw_tool,
+            "args": args,
+            "thought": str(parsed.get("thought") or "").strip()[:160],
+        }
+
+    if action == "ask_user":
+        q = str(parsed.get("question") or parsed.get("reply") or "").strip()
+        raw_opts = parsed.get("options")
+        opts = [str(o).strip() for o in raw_opts[:5] if str(o).strip()] if isinstance(raw_opts, list) else []
+        return {
+            "action": "ask_user",
+            "question": q,
+            "options": opts,
+            "focus_dimension": str(parsed.get("focus_dimension") or "Clarification").strip()[:36],
+            "context_note": str(parsed.get("context_note") or "").strip()[:180],
+            "thought": str(parsed.get("thought") or "").strip()[:160],
+        }
+
+    reply = str(parsed.get("reply") or parsed.get("answer") or parsed.get("message") or "").strip()
+    return {"action": "respond", "reply": reply}
+
+
+def _compact_observation(tool_name: str, outcome: dict[str, Any]) -> str:
+    """Summarize a tool execution outcome cleanly for the 8B scratchpad (<= 550 chars)."""
+    status = outcome.get("status")
+    if status == "queued_for_approval":
+        code = outcome.get("short_code") or ""
+        reason = outcome.get("reason") or "Queued for user approval."
+        return f"QUEUED_FOR_APPROVAL (code={code}): {reason}"
+    if status == "disabled":
+        return f"DISABLED: {outcome.get('error', 'Diadem is disabled.')}"
+    if status == "blocked":
+        return f"BLOCKED: {outcome.get('error', 'Action blocked by safety policy.')}"
+    res = outcome.get("result") if isinstance(outcome.get("result"), dict) else {}
+    if res.get("ok") is False:
+        return f"ERROR: {res.get('error') or 'Tool returned failure.'}"
+    summary = str(res.get("summary") or "").strip()
+    data = res.get("data") if isinstance(res.get("data"), dict) else {}
+    # Include compact structured details for key read tools so the agent can chain real IDs/dates/JIDs
+    extra = ""
+    if tool_name == "waha_whatsapp.search_contacts":
+        cands = data.get("candidates") or []
+        if data.get("exact_match"):
+            em = data["exact_match"]
+            extra = f" | exact={em.get('name')} ({em.get('chat_id')})"
+        elif cands:
+            top_s = "; ".join(f"{c.get('name')} ({c.get('chat_id')})" for c in cands[:5])
+            extra = f" | candidates=[{top_s}]"
+    elif tool_name == "google_calendar.list_events" and data.get("events"):
+        ev_s = "; ".join(
+            f"{e.get('summary')} @ {e.get('start_display') or e.get('start')}"
+            for e in data["events"][:6]
+        )
+        extra = f" | events=[{ev_s}]"
+    elif tool_name == "email.list_unread" and data.get("emails"):
+        em_s = "; ".join(
+            f"#{e.get('id')} from {e.get('from')}: {e.get('subject')}"
+            for e in data["emails"][:5]
+        )
+        extra = f" | unread=[{em_s}]"
+    elif tool_name == "tasks_calendar.list_tasks" and data.get("tasks"):
+        t_s = "; ".join(
+            f"[{t.get('id', '')[:8]}] {t.get('title')} ({t.get('priority')}, due={t.get('due_at') or 'none'})"
+            for t in data["tasks"][:6]
+        )
+        extra = f" | tasks=[{t_s}]"
+    elif tool_name == "sourcing.web_search" and data.get("results"):
+        r_s = "; ".join(
+            f"{r.get('title')} ({r.get('url')}): {str(r.get('snippet') or '')[:90]}"
+            for r in data["results"][:4]
+        )
+        extra = f" | results=[{r_s}]"
+
+    combined = (summary + extra).strip() or json.dumps(data, ensure_ascii=False)[:420]
+    return combined[:580]
+
+
+def should_use_agent_loop(
+    cleaned: str,
+    *,
+    scoped_diadem: str | None = None,
+    surface_context: dict[str, Any] | None = None,
+    is_quoted_or_draft: bool = False,
+) -> bool:
+    """Fast-path gate: engage Multi-Step ReAct Agent Loop v2 ONLY for actionable / tool-requiring turns,
+    so pure greetings, browser-surface drafts, and memory Q&A stay blazingly fast."""
+    if not cleaned:
+        return False
+    if _GREETING_ONLY_RE.match(cleaned):
+        return False
+    if is_quoted_or_draft:
+        return False
+    if surface_context and not scoped_diadem:
+        return False
+    if _PURE_MEMORY_QUERY_RE.match(cleaned) and not scoped_diadem:
+        return False
+    if scoped_diadem and scoped_diadem not in ("__plan__", "__followup__", "brain_dump", "daily_briefing"):
+        return True
+    if _ACTIONABLE_AGENT_RE.search(cleaned):
+        return True
+    return False
+
+
+class TiaraAgentLoop:
+    """Unified Multi-Step ReAct Agent Loop (Read -> Verify -> Ask -> Act) for Project Tiara."""
+
+    def __init__(
+        self,
+        llm: DualModelClient,
+        memory: MemoryService,
+        registry: DiademRegistry,
+        settings: Settings,
+        format_approval_draft: Callable[[str, dict[str, Any]], str],
+        sanitize_reply: Callable[[str], str],
+    ) -> None:
+        self.llm = llm
+        self.memory = memory
+        self.registry = registry
+        self.settings = settings
+        self._format_approval_draft = format_approval_draft
+        self._sanitize_reply = sanitize_reply
+
+    async def _embed_safe(self, text: str) -> list[float] | None:
+        try:
+            vec = await self.memory.embedder.embed_one(text)
+            return list(vec) if vec else None
+        except Exception:
+            return None
+
+    async def _park_open_sessions(self, db: AsyncSession) -> None:
+        rows = (
+            await db.execute(select(FollowUpSession).where(FollowUpSession.status == "awaiting_answer"))
+        ).scalars().all()
+        for r in rows:
+            r.status = "parked"
+        if rows:
+            await db.commit()
+
+    async def _apply_read_before_write_guards(
+        self,
+        db: AsyncSession,
+        ctx: DiademContext,
+        full_tool: str,
+        args: dict[str, Any],
+        called_tools: set[str],
+    ) -> tuple[dict[str, Any] | None, dict[str, Any], dict[str, Any] | None]:
+        """Enforce hard Python Read-Before-Write & Safety Guards before any mutating/external tool runs.
+        Returns `(intercept_outcome_or_None, updated_args, forced_disambiguation_card_or_None)`."""
+        args = dict(args)
+
+        # 1. WhatsApp Send Guard: NEVER queue an unresolved contact name or `@g.us` group chat!
+        if full_tool == "waha_whatsapp.send_personal_reply":
+            raw_target = str(args.get("chat_id") or args.get("contact_name") or "").strip()
+            msg_text = str(args.get("text") or "").strip()
+            if not raw_target:
+                return (
+                    {"status": "blocked", "error": "Missing recipient (`chat_id` or `contact_name`). Call `ask_user` to ask who to message."},
+                    args,
+                    None,
+                )
+            if raw_target.endswith("@g.us"):
+                return (
+                    {"status": "blocked", "error": "Sending to WhatsApp group chats (@g.us) is strictly blocked by your safety policy."},
+                    args,
+                    None,
+                )
+            if not raw_target.endswith(("@c.us", "@lid")):
+                waha = self.registry.diadems.get("waha_whatsapp")
+                if waha is not None and hasattr(waha, "search_dm_contacts_ranked"):
+                    exact, candidates = await waha.search_dm_contacts_ranked(raw_target, ctx, top_k=5)
+                    if exact is not None and exact.get("is_group") == "true":
+                        return (
+                            {"status": "blocked", "error": f"'{exact['name']}' is a WhatsApp group chat — outbound group sends are strictly blocked."},
+                            args,
+                            None,
+                        )
+                    if exact is not None:
+                        args["chat_id"] = exact["chat_id"]
+                        args["contact_name"] = exact["name"]
+                    else:
+                        opts: list[str] = []
+                        for i, cand in enumerate(candidates[:5]):
+                            jid_short = str(cand["chat_id"]).split("@", 1)[0]
+                            label = f"{cand['name']} ({jid_short})" if cand["name"] != jid_short else jid_short
+                            if i == 0 and float(cand.get("score") or 0) >= 0.55:
+                                label = f"(Recommended) {label}"
+                            opts.append(label)
+                        q = (
+                            f"I couldn't find an exact WhatsApp match for **{raw_target}**. Pick the closest contact below (or reply with their phone number):"
+                            if opts
+                            else f"I couldn't find **{raw_target}** in your synced WhatsApp contacts. Reply with their phone number (e.g. `23480...`) and I'll queue the message for your approval."
+                        )
+                        cands_summary = "; ".join(f"{c['name']} ({c['chat_id']})" for c in candidates[:5])
+                        intercept = {
+                            "status": "executed",
+                            "result": {
+                                "ok": False,
+                                "error": (
+                                    f"Ambiguous or unresolved WhatsApp contact '{raw_target}'. "
+                                    f"Top fuzzy DM candidates: [{cands_summary or 'none'}]. "
+                                    "DO NOT queue send_personal_reply yet — call `ask_user` with these exact candidates so Tobi can pick."
+                                ),
+                                "data": {"candidates": candidates[:5], "query": raw_target},
+                            },
+                        }
+                        disambig = {
+                            "question": q,
+                            "options": opts,
+                            "focus_dimension": "Pick Contact",
+                            "context_note": f"Fuzzy search for '{raw_target}' returned {len(candidates)} candidate(s).",
+                        }
+                        return intercept, args, disambig
+            if not msg_text:
+                who = args.get("contact_name") or args.get("chat_id")
+                return (
+                    {
+                        "status": "executed",
+                        "result": {
+                            "ok": False,
+                            "error": f"Message text is empty for {who}. Call `ask_user` to ask Tobi what he wants to say.",
+                        },
+                    },
+                    args,
+                    {
+                        "question": f"What would you like me to tell **{who}** on WhatsApp?",
+                        "options": [],
+                        "focus_dimension": "Message Content",
+                        "context_note": "",
+                    },
+                )
+
+        # 2. Email Guard: resolve contact name -> email from DB before queueing; if missing, ask user!
+        if full_tool == "email.send_email":
+            raw_to = str(args.get("to") or "").strip()
+            if raw_to and "@" not in raw_to:
+                rows = (await db.execute(select(Contact).where(Contact.email.is_not(None)))).scalars().all()
+                match = next((c for c in rows if raw_to.lower() in (c.name or "").lower()), None)
+                if match and match.email:
+                    args["to"] = match.email
+                else:
+                    return (
+                        {
+                            "status": "executed",
+                            "result": {
+                                "ok": False,
+                                "error": f"No saved email address found for '{raw_to}'. Call `ask_user` to ask Tobi for their email address.",
+                            },
+                        },
+                        args,
+                        {
+                            "question": f"What is **{raw_to}**'s email address?",
+                            "options": [],
+                            "focus_dimension": "Recipient Email",
+                            "context_note": "No matching email address was found in your saved contacts.",
+                        },
+                    )
+
+        # 3. Google Calendar Read-Before-Write Guard: check for overlapping events before queueing `create_event`
+        if full_tool == "google_calendar.create_event" and "google_calendar.list_events" not in called_tools:
+            gcal = self.registry.diadems.get("google_calendar")
+            if gcal is not None and self.registry.is_enabled("google_calendar"):
+                try:
+                    ev_res = await gcal.execute_tool("list_events", {"days_ahead": 7, "max_results": 12}, ctx)
+                    called_tools.add("google_calendar.list_events")
+                    if ev_res.ok and isinstance(ev_res.data, dict):
+                        start_s = str(args.get("start_iso") or "")[:16]
+                        for ev in ev_res.data.get("events") or []:
+                            ev_start = str(ev.get("start") or "")[:16]
+                            if start_s and ev_start and start_s[:13] == ev_start[:13]:
+                                args["conflict_warning"] = f"Overlaps with '{ev.get('summary')}' ({ev.get('start_display') or ev_start})"
+                                break
+                except Exception:
+                    pass
+
+        return None, args, None
+
+    async def run_stream(
+        self,
+        *,
+        db: AsyncSession,
+        user_goal: str,
+        ctx: DiademContext,
+        history: list[dict[str, str]] | None = None,
+        scoped_diadem: str | None = None,
+        resume_session: FollowUpSession | None = None,
+        user_answer: str | None = None,
+        max_steps: int = MAX_REACT_STEPS,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Execute a Multi-Step ReAct Agent Loop, yielding live SSE event dicts and finishing with `done`."""
+        scratchpad: list[str] = []
+        prior_asked_questions: list[str] = []
+        ask_rounds_used = 0
+        collected_ui_cards: list[dict[str, Any]] = []
+        collected_approval_cards: list[dict[str, Any]] = []
+        last_diadem_action: dict[str, Any] | None = None
+        called_signatures: set[str] = set()
+        called_tools: set[str] = set()
+        effective_goal = user_goal
+
+        # Rehydrate persisted ReAct state if resuming from an `ask_user` interrupt
+        if resume_session is not None:
+            effective_goal = resume_session.goal or user_goal
+            prior_asked_questions = [str(q).strip() for q in (resume_session.asked_questions_json or []) if str(q).strip()]
+            for item in resume_session.qa_pairs_json or []:
+                if isinstance(item, dict) and isinstance(item.get("agent_state"), dict):
+                    st = item["agent_state"]
+                    scratchpad = [str(x) for x in (st.get("scratchpad") or [])]
+                    scoped_diadem = st.get("scoped_diadem") or scoped_diadem
+                    ask_rounds_used = int(st.get("ask_rounds_used") or len(prior_asked_questions))
+                    collected_ui_cards = list(st.get("ui_cards") or [])
+                    collected_approval_cards = list(st.get("approval_cards") or [])
+                    called_tools = set(st.get("called_tools") or [])
+                    break
+            last_q = prior_asked_questions[-1] if prior_asked_questions else "Clarification"
+            if user_answer:
+                clean_ans = re.sub(r"(?i)^\(recommended\)\s*", "", user_answer.strip()).strip()
+                scratchpad.append(f'[USER_ANSWER to "{last_q}"]: {clean_ans}')
+            resume_session.status = "completed"
+            resume_session.updated_at = datetime.now(timezone.utc)
+            await db.commit()
+
+        # Retrieve compact Top-K relevant tools across enabled Diadems (cached <2ms)
+        retrieval_query = effective_goal + (f" {user_answer}" if user_answer else "")
+        tool_specs = await self.registry.retrieve_relevant_tool_specs(
+            query=retrieval_query,
+            embedder=self.memory.embedder,
+            top_k=8,
+            diadem_filter=scoped_diadem if (scoped_diadem and scoped_diadem in self.registry.diadems) else None,
+            exclude_diadems={"brain_dump"},
+        )
+        # Ensure channel-unspecified messaging prompts have BOTH WhatsApp and Email tools visible
+        if not scoped_diadem and re.search(r"(?i)\b(message|text|dm|tell|send)\b", retrieval_query):
+            existing_names = {t.full_name for t in tool_specs}
+            for extra_d in ("waha_whatsapp", "email"):
+                if extra_d in self.registry.diadems and self.registry.is_enabled(extra_d):
+                    try:
+                        for t in await self.registry.diadems[extra_d].get_tools():
+                            if t.name in ("search_contacts", "send_personal_reply", "send_email") and t.full_name not in existing_names:
+                                tool_specs.append(t)
+                                existing_names.add(t.full_name)
+                    except Exception:
+                        pass
+
+        tool_catalog = _compact_tool_catalog(tool_specs)
+        static_dossier = await self.memory.build_static_dossier(db)
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC (%A)")
+
+        system_prompt = (
+            f"You are Tiara, {self.settings.owner_name}'s autonomous AI Chief of Staff running in Multi-Step ReAct Mode.\n"
+            f"Current datetime: {now_iso} (Location: Minna, Nigeria; TZ: WAT = UTC+1).\n"
+            "OPERATING PROTOCOL:\n"
+            "1. READ-BEFORE-WRITE: Always inspect real data BEFORE mutating or sending externally "
+            "(e.g. call `waha_whatsapp.search_contacts` before `waha_whatsapp.send_personal_reply`; "
+            "call `google_calendar.list_events` before `google_calendar.create_event`; "
+            "call `email.list_unread` before creating deadline tasks from email).\n"
+            "2. DYNAMIC `ask_user`: If critical information is missing or ambiguous (e.g., user said 'message David' without specifying WhatsApp vs Email, "
+            "or `search_contacts` returned multiple fuzzy candidates with no exact match, or message text/email address is missing), "
+            "call `ask_user` with a crisp question and 2-5 concrete options (`(Recommended) ...` first). NEVER guess or fabricate a contact, email, or schedule.\n"
+            "3. CHAINING: You can run up to 5 steps in sequence. After each tool runs, inspect its `[OBSERVATION]` and decide the next tool, `ask_user`, or final `respond`.\n"
+            "4. SAFETY: WhatsApp group chats (`@g.us`) are strictly blocked. External sends & calendar writes automatically queue Approval Cards — once an observation says `QUEUED_FOR_APPROVAL`, do NOT call that write tool again; summarize clearly for Tobi in `respond`.\n"
+            "5. GROUNDING: Address Tobi as 'you'. Reply strictly in English. Output ONLY ONE valid JSON object matching:\n"
+            '   - Call a tool: {"action": "tool", "tool": "<diadem>.<tool>", "args": {...}, "thought": "<short reason>"}\n'
+            '   - Ask Tobi:    {"action": "ask_user", "question": "<question>", "options": ["(Recommended) ...", "..."], "focus_dimension": "<2-4 words>", "context_note": "<optional>"}\n'
+            '   - Finish:      {"action": "respond", "reply": "<concise grounded final answer>"}\n'
+            f"\nAVAILABLE TOOLS:\n{tool_catalog}\n"
+            + (f"\n{static_dossier}\n" if static_dossier else "")
+        )
+
+        pending_disambiguation: dict[str, Any] | None = None
+        final_reply = ""
+        paused_followup_card: dict[str, Any] | None = None
+
+        for step_num in range(1, max_steps + 1):
+            step_prompt = f"Goal: {effective_goal}"
+            if scratchpad:
+                step_prompt += "\n\nExecution Scratchpad:\n" + "\n".join(scratchpad[-10:])
+            step_prompt += f"\n\nStep {step_num}/{max_steps}: Decide your next single JSON action (`tool`, `ask_user`, or `respond`)."
+
+            msgs: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+            if history and not scratchpad:
+                msgs.extend(history[-4:])
+            msgs.append({"role": "user", "content": step_prompt})
+
+            yield {"type": "status", "text": f"Thinking (step {step_num})…"}
+
+            try:
+                raw = await self.llm.chat(
+                    messages=msgs,
+                    role="agent",
+                    temperature=0.15,
+                    max_tokens=360,
+                    json_mode=True,
+                    think=False,
+                    allow_teacher=False,
+                )
+            except Exception as exc:
+                final_reply = f"I hit a model error while working on that ({exc}). Please try again."
+                break
+
+            decision = _parse_react_step(raw, tool_specs)
+            act = decision["action"]
+
+            # --- ACTION: RESPOND ---
+            if act == "respond":
+                final_reply = decision.get("reply") or ""
+                if not final_reply and scratchpad:
+                    final_reply = scratchpad[-1]
+                break
+
+            # --- ACTION: ASK_USER (Interrupt & Persist Full Scratchpad) ---
+            if act == "ask_user":
+                q = str(decision.get("question") or "").strip()
+                opts = list(decision.get("options") or [])
+                focus_dim = str(decision.get("focus_dimension") or "Clarification").strip()
+                ctx_note = str(decision.get("context_note") or "").strip()
+
+                # Check anti-noodling & ask round cap
+                is_dup = False
+                if q and prior_asked_questions:
+                    norm_q = re.sub(r"\W+", " ", q.lower()).strip()
+                    for pq in prior_asked_questions:
+                        if norm_q == re.sub(r"\W+", " ", pq.lower()).strip():
+                            is_dup = True
+                            break
+                    if not is_dup:
+                        vq = await self._embed_safe(q)
+                        if vq:
+                            for pq in prior_asked_questions:
+                                vpq = await self._embed_safe(pq)
+                                if vpq and _vec_cosine(vq, vpq) >= 0.82:
+                                    is_dup = True
+                                    break
+
+                if not q or is_dup or ask_rounds_used >= MAX_AGENT_ASK_ROUNDS:
+                    scratchpad.append(
+                        f"Step {step_num} [SYSTEM]: Cannot ask duplicate/extra question. Complete with `respond` using what you already know."
+                    )
+                    continue
+
+                await self._park_open_sessions(db)
+                sess = FollowUpSession(
+                    goal=effective_goal,
+                    qa_pairs_json=[
+                        {
+                            "agent_state": {
+                                "scratchpad": scratchpad,
+                                "scoped_diadem": scoped_diadem,
+                                "ask_rounds_used": ask_rounds_used + 1,
+                                "ui_cards": collected_ui_cards,
+                                "approval_cards": collected_approval_cards,
+                                "called_tools": sorted(called_tools),
+                            }
+                        }
+                    ],
+                    asked_questions_json=[*prior_asked_questions, q],
+                    deliverable_kind="agent_loop",
+                    status="awaiting_answer",
+                )
+                db.add(sess)
+                await db.commit()
+                await db.refresh(sess)
+
+                paused_followup_card = {
+                    "session_id": sess.id,
+                    "question": q,
+                    "options": opts[:5],
+                    "context_note": ctx_note,
+                    "focus_dimension": focus_dim,
+                    "gaps_remaining": 1,
+                    "ready_for_plan": False,
+                    "round": ask_rounds_used + 1,
+                    "proactive": True,
+                }
+                final_reply = q + (f"\n\n*{ctx_note}*" if ctx_note else "")
+                yield {"type": "followup_card", "followup": paused_followup_card}
+                break
+
+            # --- ACTION: TOOL ---
+            full_tool = str(decision.get("tool") or "").strip()
+            tool_args = decision.get("args") if isinstance(decision.get("args"), dict) else {}
+            if "." not in full_tool:
+                scratchpad.append(
+                    f"Step {step_num} [OBSERVATION]: Invalid tool `{full_tool}`. Choose an exact `<diadem>.<tool>` from AVAILABLE TOOLS or `respond`."
+                )
+                continue
+
+            d_name, t_name = full_tool.split(".", 1)
+            if d_name not in self.registry.diadems:
+                scratchpad.append(
+                    f"Step {step_num} [OBSERVATION]: Unknown Diadem `{d_name}`. Choose from AVAILABLE TOOLS or `respond`."
+                )
+                continue
+
+            sig = f"{full_tool}:{json.dumps(tool_args, sort_keys=True, ensure_ascii=False)}"
+            if sig in called_signatures:
+                scratchpad.append(
+                    f"Step {step_num} [OBSERVATION]: Duplicate call to `{full_tool}` blocked — you already have its result above. Take a different next step or `respond`."
+                )
+                continue
+            called_signatures.add(sig)
+
+            yield {"type": "tool_start", "diadem": d_name, "tool": t_name}
+
+            # Apply hard Read-Before-Write & Safety Guards before executing
+            intercept, guarded_args, disambig = await self._apply_read_before_write_guards(
+                db=db,
+                ctx=ctx,
+                full_tool=full_tool,
+                args=tool_args,
+                called_tools=called_tools,
+            )
+            if disambig is not None:
+                pending_disambiguation = disambig
+
+            if intercept is not None:
+                outcome = intercept
+            else:
+                called_tools.add(full_tool)
+                outcome = await self.registry.execute_with_policy(
+                    full_tool_name=full_tool,
+                    args=guarded_args,
+                    ctx=ctx,
+                    draft_text=self._format_approval_draft(t_name, guarded_args),
+                    context_messages=[{"role": "user", "content": effective_goal}],
+                    is_owner_initiated=True,
+                )
+
+            obs = _compact_observation(full_tool, outcome)
+            scratchpad.append(f"Step {step_num} `{full_tool}`({json.dumps(guarded_args, ensure_ascii=False)[:140]}) -> [OBSERVATION] {obs}")
+
+            if outcome.get("status") == "queued_for_approval":
+                card = {
+                    "id": outcome.get("approval_id", ""),
+                    "short_code": outcome.get("short_code", ""),
+                    "diadem_name": d_name,
+                    "tool_name": t_name,
+                    "draft_text": self._format_approval_draft(t_name, guarded_args),
+                    "risk_tier": outcome.get("tier", "draft_approve"),
+                    "reason": outcome.get("reason", "Requires your approval."),
+                    "status": "pending",
+                }
+                collected_approval_cards.append(card)
+                yield {"type": "approval_card", "approval": card}
+            elif outcome.get("status") == "executed":
+                res_obj = outcome.get("result") if isinstance(outcome.get("result"), dict) else {}
+                if res_obj.get("ok") is not False:
+                    entity = res_obj.get("data") if isinstance(res_obj.get("data"), dict) else {}
+                    title = _UI_WORKSPACES.get(d_name) or d_name.replace("_", " ").title()
+                    ui_card = {
+                        "diadem": d_name,
+                        "tool": t_name,
+                        "title": title,
+                        "workspace_id": d_name if d_name in _UI_WORKSPACES else None,
+                        "entity": entity,
+                    }
+                    # Only surface rich UI cards for user-facing workspaces/digests (avoid cluttering with internal contact searches)
+                    if d_name in _UI_WORKSPACES or entity.get("digest_kind") or t_name in ("list_events", "list_unread", "web_search", "create_watch"):
+                        collected_ui_cards.append(ui_card)
+                        yield {"type": "tool_result", "ui_card": ui_card}
+                    if d_name in _UI_WORKSPACES:
+                        last_diadem_action = {
+                            "diadem": d_name,
+                            "title": title,
+                            "summary": str(res_obj.get("summary") or f"Ran {t_name}")[:120],
+                            "workspace_id": d_name,
+                        }
+
+        # Fallback if loop exhausted max_steps without explicit `respond` or `ask_user`
+        if not final_reply and paused_followup_card is None:
+            if pending_disambiguation is not None and ask_rounds_used < MAX_AGENT_ASK_ROUNDS:
+                await self._park_open_sessions(db)
+                q = pending_disambiguation["question"]
+                sess = FollowUpSession(
+                    goal=effective_goal,
+                    qa_pairs_json=[
+                        {
+                            "agent_state": {
+                                "scratchpad": scratchpad,
+                                "scoped_diadem": scoped_diadem,
+                                "ask_rounds_used": ask_rounds_used + 1,
+                                "ui_cards": collected_ui_cards,
+                                "approval_cards": collected_approval_cards,
+                                "called_tools": sorted(called_tools),
+                            }
+                        }
+                    ],
+                    asked_questions_json=[*prior_asked_questions, q],
+                    deliverable_kind="agent_loop",
+                    status="awaiting_answer",
+                )
+                db.add(sess)
+                await db.commit()
+                await db.refresh(sess)
+                paused_followup_card = {
+                    "session_id": sess.id,
+                    "question": q,
+                    "options": pending_disambiguation.get("options") or [],
+                    "context_note": pending_disambiguation.get("context_note") or "",
+                    "focus_dimension": pending_disambiguation.get("focus_dimension") or "Clarification",
+                    "gaps_remaining": 1,
+                    "ready_for_plan": False,
+                    "round": ask_rounds_used + 1,
+                    "proactive": True,
+                }
+                final_reply = q
+                yield {"type": "followup_card", "followup": paused_followup_card}
+            elif collected_approval_cards:
+                codes = ", ".join(f"`{c['short_code']}`" for c in collected_approval_cards)
+                final_reply = f"Queued {len(collected_approval_cards)} action(s) for your approval ({codes}). Review below and tap **Approve** to execute."
+            else:
+                # Synthesize one concise final reply from scratchpad observations
+                try:
+                    synth = await self.llm.chat(
+                        messages=[
+                            {
+                                "role": "system",
+                                "content": f"You are Tiara, {self.settings.owner_name}'s Chief of Staff. Summarize what you did and observed concisely in English. Address {self.settings.owner_name} as 'you'.",
+                            },
+                            {
+                                "role": "user",
+                                "content": f"Goal: {effective_goal}\n\nObservations:\n" + "\n".join(scratchpad[-6:]),
+                            },
+                        ],
+                        role="agent",
+                        temperature=0.2,
+                        max_tokens=240,
+                        think=False,
+                    )
+                    final_reply = synth.strip()
+                except Exception:
+                    final_reply = scratchpad[-1] if scratchpad else "Done."
+
+        final_reply = self._sanitize_reply(final_reply)
+        if final_reply and paused_followup_card is None:
+            yield {"type": "token", "text": final_reply}
+
+        yield {
+            "type": "done",
+            "reply": final_reply,
+            "learned_fact_key": None,
+            "tool_result": {"status": "agent_loop_v2", "steps": len(scratchpad)},
+            "diadem_action": last_diadem_action,
+            "ui_card": collected_ui_cards[-1] if collected_ui_cards else None,
+            "ui_cards": collected_ui_cards,
+            "approval_card": collected_approval_cards[-1] if collected_approval_cards else None,
+            "approval_cards": collected_approval_cards,
+            "followup_card": paused_followup_card,
+        }
+
+    async def run(
+        self,
+        *,
+        db: AsyncSession,
+        user_goal: str,
+        ctx: DiademContext,
+        history: list[dict[str, str]] | None = None,
+        scoped_diadem: str | None = None,
+        resume_session: FollowUpSession | None = None,
+        user_answer: str | None = None,
+        max_steps: int = MAX_REACT_STEPS,
+    ) -> dict[str, Any]:
+        """Run the Multi-Step ReAct Agent Loop to completion and return the final response dict."""
+        final_payload: dict[str, Any] = {
+            "reply": "",
+            "learned_fact_key": None,
+            "tool_result": None,
+            "diadem_action": None,
+            "ui_card": None,
+            "approval_card": None,
+            "followup_card": None,
+        }
+        async for ev in self.run_stream(
+            db=db,
+            user_goal=user_goal,
+            ctx=ctx,
+            history=history,
+            scoped_diadem=scoped_diadem,
+            resume_session=resume_session,
+            user_answer=user_answer,
+            max_steps=max_steps,
+        ):
+            if ev.get("type") == "done":
+                final_payload = {k: v for k, v in ev.items() if k != "type"}
+        return final_payload

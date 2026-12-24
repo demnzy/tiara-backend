@@ -319,6 +319,20 @@ class WAHAWhatsAppDiadem(BaseDiadem):
             ),
             ToolSpec(
                 diadem_name=self.name,
+                name="search_contacts",
+                description="Read-only: fuzzy-search Tobi's 1-on-1 WhatsApp DM contacts (name, nickname, or phone) to get exact chat_id before sending.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Name, nickname, or phone number to look up"},
+                        "top_k": {"type": "integer", "description": "Max fuzzy candidates to return (default 5)"},
+                    },
+                    "required": ["query"],
+                },
+                default_tier=self.get_tool_default_tier("search_contacts"),
+            ),
+            ToolSpec(
+                diadem_name=self.name,
                 name="draft_reply_suggestion",
                 description="Read-only: read recent messages from a contact and draft a natural reply in Tobi's voice for copy/paste (NEVER sends automatically).",
                 input_schema={
@@ -436,6 +450,38 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                 )
                 await ctx.db.commit()
             return res
+
+        if tool_name == "search_contacts":
+            q = str(args.get("query") or args.get("name") or "").strip()
+            top_k = max(1, min(10, int(args.get("top_k") or 5)))
+            if not q:
+                return ToolResult(ok=False, error="Provide a `query` (name, nickname, or phone number) to search.")
+            exact, candidates = await self.search_dm_contacts_ranked(q, ctx, top_k=top_k)
+            if exact is not None and exact.get("is_group") == "true":
+                return ToolResult(
+                    ok=False,
+                    data={"exact_match": exact, "candidates": [], "blocked_group": True},
+                    error=f"'{exact['name']}' is a WhatsApp group chat (@g.us) — outbound group sends are strictly blocked.",
+                )
+            lines: list[str] = []
+            if exact is not None:
+                lines.append(f"Exact DM match: {exact['name']} ({exact['chat_id']}, score={exact['score']})")
+            elif candidates:
+                lines.append(f"No exact match for '{q}'. Top {len(candidates)} fuzzy DM candidates:")
+                for c in candidates:
+                    lines.append(f"- {c['name']} ({c['chat_id']}, score={c['score']})")
+            else:
+                lines.append(f"No synced WhatsApp DM contacts matched '{q}'.")
+            return ToolResult(
+                ok=True,
+                data={
+                    "query": q,
+                    "exact_match": exact,
+                    "candidates": candidates,
+                    "count": len(candidates),
+                },
+                summary="\n".join(lines),
+            )
 
         if tool_name == "summarize_inbox":
             hours = max(1, min(168, int(args.get("hours", 24))))

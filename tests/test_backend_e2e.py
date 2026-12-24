@@ -407,36 +407,38 @@ def test_slash_commands_task_workspace_mutations_and_jump_cards(tmp_path: Path) 
 def test_react_sse_tool_calling_stream_and_ui_card(tmp_path: Path) -> None:
     app, _, fake_llm = _make_test_app(tmp_path)
 
-    # Stub native Ollama ReAct stream: Turn 1 emits a tool_call, Turn 2 streams grounded tokens
+    # Stub Agent Loop v2 ReAct steps: Step 1 calls tasks_calendar.create_task, Step 2 responds
     call_count = {"n": 0}
 
-    async def fake_stream(
+    async def fake_chat(
         messages,
         role="agent",
         temperature=0.35,
         max_tokens=240,
-        tools=None,
+        json_mode=False,
         think=False,
         allow_teacher=False,
     ):
         call_count["n"] += 1
         if call_count["n"] == 1:
-            assert tools and any("tasks_calendar" in t["function"]["name"] for t in tools)
-            yield {
-                "type": "tool_calls",
-                "calls": [
-                    {
-                        "id": "call_1",
-                        "name": "tasks_calendar__create_task",
-                        "arguments": json.dumps({"title": "Ship ReAct loop", "priority": "high"}),
-                    }
-                ],
+            sys_txt = messages[0]["content"]
+            assert "tasks_calendar.create_task" in sys_txt
+            return json.dumps(
+                {
+                    "action": "tool",
+                    "tool": "tasks_calendar.create_task",
+                    "args": {"title": "Ship ReAct loop", "priority": "high"},
+                    "thought": "Create the requested high priority task.",
+                }
+            )
+        return json.dumps(
+            {
+                "action": "respond",
+                "reply": "Done — added Ship ReAct loop (high priority).",
             }
-        else:
-            yield {"type": "token", "text": "Done — "}
-            yield {"type": "token", "text": "added Ship ReAct loop."}
+        )
 
-    fake_llm.chat_stream = fake_stream
+    fake_llm.chat = fake_chat
 
     with TestClient(app) as client:
         headers = _auth_headers(client)
