@@ -82,26 +82,72 @@ class WAHAWhatsAppDiadem(BaseDiadem):
         matches: list[dict[str, str]] = []
         seen_jids: set[str] = set()
 
-        # 1. Check live WAHA chats overview
+        # 1. Query FULL WhatsApp Contacts Address Book (`/api/contacts/all`) + top 150 recent chats (`/chats/overview`)
         try:
             base_url, api_key, session = self._resolve_endpoint("personal", ctx.settings)
             headers = {"X-Api-Key": api_key} if api_key else {}
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                ov = await client.get(f"{base_url}/api/{session}/chats/overview", params={"limit": 60}, headers=headers)
-                if ov.status_code == 200 and isinstance(ov.json(), list):
-                    for ch in ov.json():
-                        jid = str(ch.get("id") or "")
-                        if not jid or jid.endswith(("@broadcast", "@newsletter")):
-                            continue
-                        name = str(ch.get("name") or jid)
-                        if t_low in name.lower() or t_low in jid.lower():
-                            if jid not in seen_jids:
-                                seen_jids.add(jid)
-                                matches.append({
-                                    "name": name,
-                                    "chat_id": jid,
-                                    "is_group": "true" if jid.endswith("@g.us") else "false",
-                                })
+            async with httpx.AsyncClient(timeout=12.0) as client:
+                # 1a. Full WhatsApp Contacts Book (finds ANY saved contact, even if not in recent chats!)
+                try:
+                    cr = await client.get(
+                        f"{base_url}/api/contacts/all",
+                        params={"session": session},
+                        headers=headers,
+                    )
+                    if cr.status_code == 200 and isinstance(cr.json(), list):
+                        for ct in cr.json():
+                            if not isinstance(ct, dict):
+                                continue
+                            jid = str(ct.get("id") or "")
+                            if not jid or jid.endswith(("@g.us", "@broadcast", "@newsletter")):
+                                continue
+                            if "@" not in jid:
+                                d = "".join(ch for ch in jid if ch.isdigit())
+                                if not d:
+                                    continue
+                                jid = f"{d}@c.us"
+                            candidates = [
+                                str(ct.get("name") or ""),
+                                str(ct.get("pushname") or ""),
+                                str(ct.get("shortName") or ""),
+                                str(ct.get("number") or ""),
+                                jid,
+                            ]
+                            if any(t_low in cand.lower() for cand in candidates if cand):
+                                display = next((c.strip() for c in candidates[:3] if c.strip()), jid)
+                                if jid not in seen_jids:
+                                    seen_jids.add(jid)
+                                    matches.append({
+                                        "name": display,
+                                        "chat_id": jid,
+                                        "is_group": "false",
+                                    })
+                except Exception:
+                    pass
+
+                # 1b. Recent 150 Chats Overview (catches unsaved numbers & active chat names)
+                try:
+                    ov = await client.get(
+                        f"{base_url}/api/{session}/chats/overview",
+                        params={"limit": 150},
+                        headers=headers,
+                    )
+                    if ov.status_code == 200 and isinstance(ov.json(), list):
+                        for ch in ov.json():
+                            jid = str(ch.get("id") or "")
+                            if not jid or jid.endswith(("@broadcast", "@newsletter")):
+                                continue
+                            name = str(ch.get("name") or jid)
+                            if t_low in name.lower() or t_low in jid.lower():
+                                if jid not in seen_jids:
+                                    seen_jids.add(jid)
+                                    matches.append({
+                                        "name": name,
+                                        "chat_id": jid,
+                                        "is_group": "true" if jid.endswith("@g.us") else "false",
+                                    })
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -222,7 +268,7 @@ class WAHAWhatsAppDiadem(BaseDiadem):
         if api_key:
             headers["X-Api-Key"] = api_key
 
-        if not chat_id.endswith("@c.us") and not chat_id.endswith("@g.us"):
+        if not chat_id.endswith(("@c.us", "@g.us", "@lid")):
             digits = "".join(ch for ch in chat_id if ch.isdigit())
             chat_id = f"{digits}@c.us"
 
@@ -284,7 +330,7 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                     ok=False,
                     error="Sending to WhatsApp group chats (@g.us) is strictly blocked by your safety policy.",
                 )
-            if not chat_id.endswith("@c.us"):
+            if not chat_id.endswith(("@c.us", "@lid")):
                 resolved = await self.resolve_dm_contacts(chat_id, ctx)
                 if not resolved:
                     return ToolResult(ok=False, error=f"Could not find WhatsApp contact matching '{chat_id}'.")
