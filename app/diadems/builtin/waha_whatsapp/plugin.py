@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import asyncio
+import difflib
+import re
 import time
 from typing import Any
 
@@ -65,29 +67,57 @@ class WAHAWhatsAppDiadem(BaseDiadem):
             max_hr = 10
         return {"send_mode": send_mode, "vip_contacts": vip_list, "max_sends_per_hour": max_hr}
 
-    async def resolve_dm_contacts(self, target: str, ctx: DiademContext) -> list[dict[str, str]]:
-        """Resolve a human contact name or phone number to 1-on-1 `@c.us` DM targets (NEVER `@g.us` groups)."""
-        clean = (target or "").strip()
-        if not clean:
-            return []
-        if clean.endswith("@g.us"):
-            return [{"name": clean, "chat_id": clean, "is_group": "true"}]
-        if clean.endswith("@c.us"):
-            return [{"name": clean, "chat_id": clean, "is_group": "false"}]
-        digits = "".join(ch for ch in clean if ch.isdigit())
-        if len(digits) >= 10 and len(digits) >= len(clean) - 4:
-            return [{"name": clean, "chat_id": f"{digits}@c.us", "is_group": "false"}]
+    @staticmethod
+    def _norm_contact_text(s: str) -> str:
+        """Strip apostrophes, punctuation, and emojis so e.g. 'ill manage it' == 'I'll manage it'."""
+        cleaned = re.sub(r"['’`]", "", (s or "").lower())
+        cleaned = re.sub(r"[^a-z0-9\s]", " ", cleaned)
+        return " ".join(cleaned.split()).strip()
 
-        t_low = clean.lower()
-        matches: list[dict[str, str]] = []
+    async def _fetch_all_dm_directory(self, ctx: DiademContext) -> list[dict[str, Any]]:
+        """Pull every 1-on-1 DM contact from WAHA `/api/contacts/all`, `/chats/overview`, and local Contacts DB.
+        Strictly excludes `@g.us` group chats, broadcasts, and newsletters."""
+        directory: list[dict[str, Any]] = []
         seen_jids: set[str] = set()
 
-        # 1. Query FULL WhatsApp Contacts Address Book (`/api/contacts/all`) + top 150 recent chats (`/chats/overview`)
+        def _add(name: str, jid: str, aliases: list[str], recency_bonus: float = 0.0) -> None:
+            if not jid or jid.endswith(("@g.us", "@broadcast", "@newsletter")):
+                return
+            if "@" not in jid:
+                d = "".join(ch for ch in jid if ch.isdigit())
+                if not d:
+                    return
+                jid = f"{d}@c.us"
+            if jid in seen_jids:
+                # Merge extra aliases into existing entry
+                for existing in directory:
+                    if existing["chat_id"] == jid:
+                        for al in aliases:
+                            if al and al not in existing["aliases"]:
+                                existing["aliases"].append(al)
+                        if recency_bonus > existing["recency_bonus"]:
+                            existing["recency_bonus"] = recency_bonus
+                        if existing["name"] == jid and name and name != jid:
+                            existing["name"] = name
+                        break
+                return
+            seen_jids.add(jid)
+            clean_aliases = [a.strip() for a in [name, *aliases] if a and a.strip()]
+            directory.append(
+                {
+                    "name": (name or "").strip() or jid,
+                    "chat_id": jid,
+                    "aliases": clean_aliases or [jid],
+                    "is_group": "false",
+                    "recency_bonus": recency_bonus,
+                }
+            )
+
         try:
             base_url, api_key, session = self._resolve_endpoint("personal", ctx.settings)
             headers = {"X-Api-Key": api_key} if api_key else {}
             async with httpx.AsyncClient(timeout=12.0) as client:
-                # 1a. Full WhatsApp Contacts Book (finds ANY saved contact, even if not in recent chats!)
+                # 1a. Full WhatsApp Contacts Address Book
                 try:
                     cr = await client.get(
                         f"{base_url}/api/contacts/all",
@@ -99,80 +129,128 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                             if not isinstance(ct, dict):
                                 continue
                             jid = str(ct.get("id") or "")
-                            if not jid or jid.endswith(("@g.us", "@broadcast", "@newsletter")):
-                                continue
-                            if "@" not in jid:
-                                d = "".join(ch for ch in jid if ch.isdigit())
-                                if not d:
-                                    continue
-                                jid = f"{d}@c.us"
-                            candidates = [
-                                str(ct.get("name") or ""),
-                                str(ct.get("pushname") or ""),
-                                str(ct.get("shortName") or ""),
-                                str(ct.get("number") or ""),
-                                jid,
-                            ]
-                            if any(t_low in cand.lower() for cand in candidates if cand):
-                                display = next((c.strip() for c in candidates[:3] if c.strip()), jid)
-                                if jid not in seen_jids:
-                                    seen_jids.add(jid)
-                                    matches.append({
-                                        "name": display,
-                                        "chat_id": jid,
-                                        "is_group": "false",
-                                    })
+                            nm = str(ct.get("name") or "").strip()
+                            pn = str(ct.get("pushname") or "").strip()
+                            sn = str(ct.get("shortName") or "").strip()
+                            num = str(ct.get("number") or "").strip()
+                            display = nm or pn or sn or num or jid
+                            _add(display, jid, [nm, pn, sn, num], recency_bonus=0.0)
                 except Exception:
                     pass
 
-                # 1b. Recent 150 Chats Overview (catches unsaved numbers & active chat names)
+                # 1b. Recent 200 Chats Overview (recency boost so active friends rank higher)
                 try:
                     ov = await client.get(
                         f"{base_url}/api/{session}/chats/overview",
-                        params={"limit": 150},
+                        params={"limit": 200},
                         headers=headers,
                     )
                     if ov.status_code == 200 and isinstance(ov.json(), list):
-                        for ch in ov.json():
+                        chats = ov.json()
+                        for idx, ch in enumerate(chats):
                             jid = str(ch.get("id") or "")
-                            if not jid or jid.endswith(("@broadcast", "@newsletter")):
-                                continue
-                            name = str(ch.get("name") or jid)
-                            if t_low in name.lower() or t_low in jid.lower():
-                                if jid not in seen_jids:
-                                    seen_jids.add(jid)
-                                    matches.append({
-                                        "name": name,
-                                        "chat_id": jid,
-                                        "is_group": "true" if jid.endswith("@g.us") else "false",
-                                    })
+                            name = str(ch.get("name") or jid).strip()
+                            bonus = max(0.0, 0.05 * (1.0 - idx / max(1, len(chats))))
+                            _add(name, jid, [name], recency_bonus=bonus)
                 except Exception:
                     pass
         except Exception:
             pass
 
-        # 2. Check Tiara's local Contacts DB
+        # 2. Local Tiara Contacts DB
         try:
             rows = (await ctx.db.execute(select(Contact))).scalars().all()
             for c in rows:
-                if t_low in (c.name or "").lower() or t_low in (c.phone_e164 or "").lower():
-                    jid = c.phone_e164 if "@" in c.phone_e164 else f"{''.join(ch for ch in c.phone_e164 if ch.isdigit())}@c.us"
-                    if jid not in seen_jids:
-                        seen_jids.add(jid)
-                        matches.append({
-                            "name": c.name,
-                            "chat_id": jid,
-                            "is_group": "true" if jid.endswith("@g.us") else "false",
-                        })
+                if not c.phone_e164 or c.phone_e164.endswith(("@g.us", "@broadcast", "@newsletter")):
+                    continue
+                jid = c.phone_e164 if "@" in c.phone_e164 else f"{''.join(ch for ch in c.phone_e164 if ch.isdigit())}@c.us"
+                _add(c.name or jid, jid, [c.name or "", c.phone_e164], recency_bonus=0.03)
         except Exception:
             pass
 
-        # Prefer exact DM matches over partial matches, and separate groups clearly
-        dm_exact = [m for m in matches if m["is_group"] == "false" and m["name"].lower() == t_low]
-        if dm_exact:
-            return dm_exact
-        dm_matches = [m for m in matches if m["is_group"] == "false"]
-        return dm_matches if dm_matches else matches
+        return directory
+
+    async def search_dm_contacts_ranked(
+        self, target: str, ctx: DiademContext, top_k: int = 5
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        """Fuzzy + punctuation-normalized WhatsApp DM contact matcher.
+        Returns `(exact_match_or_None, top_k_ranked_candidates)`.
+        - Never returns `@g.us` group chats.
+        - `exact_match` is set ONLY when there is a single unambiguous high-confidence hit (`score >= 0.90`).
+        - Otherwise `top_k_ranked_candidates` gives up to 5 best fuzzy candidates for Follow-Up disambiguation!"""
+        clean = (target or "").strip()
+        if not clean:
+            return None, []
+        if clean.endswith("@g.us"):
+            return {"name": clean, "chat_id": clean, "is_group": "true", "score": 1.0}, []
+        if clean.endswith(("@c.us", "@lid")):
+            hit = {"name": clean, "chat_id": clean, "is_group": "false", "score": 1.0}
+            return hit, [hit]
+        digits = "".join(ch for ch in clean if ch.isdigit())
+        if len(digits) >= 10 and len(digits) >= len(clean) - 4:
+            hit = {"name": clean, "chat_id": f"{digits}@c.us", "is_group": "false", "score": 1.0}
+            return hit, [hit]
+
+        q_norm = self._norm_contact_text(clean)
+        q_tokens = [t for t in q_norm.split() if t]
+        directory = await self._fetch_all_dm_directory(ctx)
+        if not directory:
+            return None, []
+
+        scored: list[dict[str, Any]] = []
+        for entry in directory:
+            best = 0.0
+            for alias in entry["aliases"]:
+                a_norm = self._norm_contact_text(alias)
+                if not a_norm:
+                    continue
+                if a_norm == q_norm:
+                    best = max(best, 1.0)
+                    continue
+                if q_norm and q_norm in a_norm:
+                    ratio = len(q_norm) / max(len(a_norm), 1)
+                    best = max(best, 0.86 + 0.10 * ratio)
+                elif a_norm and a_norm in q_norm and len(a_norm) >= 3:
+                    best = max(best, 0.84)
+                # Full-string fuzzy similarity
+                seq_full = difflib.SequenceMatcher(None, q_norm, a_norm).ratio()
+                best = max(best, seq_full * 0.88)
+                # Token-level fuzzy similarity (catches "pamify" vs "Pammy" or "David FUTMinna")
+                a_tokens = [t for t in a_norm.split() if t]
+                if q_tokens and a_tokens:
+                    tok_scores = [
+                        max(difflib.SequenceMatcher(None, qt, at).ratio() for at in a_tokens)
+                        for qt in q_tokens
+                    ]
+                    avg_tok = sum(tok_scores) / len(tok_scores)
+                    best = max(best, avg_tok * 0.86)
+            final_score = round(min(1.0, best + entry.get("recency_bonus", 0.0)), 4)
+            scored.append(
+                {
+                    "name": entry["name"],
+                    "chat_id": entry["chat_id"],
+                    "is_group": "false",
+                    "score": final_score,
+                }
+            )
+
+        scored.sort(key=lambda x: x["score"], reverse=True)
+        top_candidates = [c for c in scored if c["score"] >= 0.38][:top_k]
+        if not top_candidates:
+            # Always surface top recent DM contacts as fallback options if directory isn't empty
+            top_candidates = scored[:top_k]
+
+        if scored and scored[0]["score"] >= 0.90:
+            if len(scored) == 1 or (scored[0]["score"] - scored[1]["score"]) >= 0.08:
+                return scored[0], top_candidates
+        return None, top_candidates
+
+    async def resolve_dm_contacts(self, target: str, ctx: DiademContext) -> list[dict[str, str]]:
+        """Backward-compatible wrapper returning exact match or ranked fuzzy DM candidates."""
+        exact, top = await self.search_dm_contacts_ranked(target, ctx, top_k=5)
+        if exact is not None:
+            return [exact]
+        return top
 
     async def get_tools(self) -> list[ToolSpec]:
         return [

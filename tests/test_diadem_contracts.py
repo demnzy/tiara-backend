@@ -1299,3 +1299,95 @@ def test_whatsapp_escalation_first_group_block_vip_queue_and_edit_strip(tmp_path
         assert sent_payloads[0]["chat_id"] == "2348011112222@c.us"
         assert sent_payloads[0]["text"] == "Give me 10 mins, almost there"
         assert "WhatsApp to" not in sent_payloads[0]["text"]
+
+
+def test_dynamic_contact_fuzzy_top5_followup_and_channel_disambiguation(tmp_path: Path) -> None:
+    """Verify complete end-to-end dynamic messaging flow:
+    1. Punctuation-normalized match ('ill manage it' -> 'I'll manage it') resolves BEFORE queueing Approval Card.
+    2. Fuzzy/unmatched contact ('pamify') does NOT queue a broken Approval Card; opens Follow-Up with Top-5 ranked contacts.
+    3. Picking a Top-5 candidate immediately queues the verified Approval Card with real JID -> Approve sends!
+    4. Channel-unspecified prompt ('message David happy christmas' without 'whatsapp') asks WhatsApp vs Email first.
+    5. Missing message text ('can you message David on whatsapp') asks what to tell David instead of inventing fluff.
+    """
+    from app.diadems.base import ToolResult
+
+    app, _, _ = _make_app(tmp_path)
+    sent_payloads: list[dict] = []
+
+    def _sse(client, headers, message, session_id=None):
+        payload = {"message": message, "history": []}
+        if session_id:
+            payload["followup_session_id"] = session_id
+        r = client.post("/v1/chat/stream", json=payload, headers=headers)
+        assert r.status_code == 200
+        events = [json.loads(line[6:]) for line in r.text.splitlines() if line.startswith("data: ")]
+        return {e["type"]: e for e in events}
+
+    with TestClient(app) as client:
+        headers = _auth(client)
+        app.state.settings.waha_personal_enabled = True
+        app.state.settings.waha_personal_read_only = False
+        waha = app.state.registry.diadems["waha_whatsapp"]
+
+        fake_directory = [
+            {"name": "I'll manage it", "chat_id": "2348010000001@c.us", "aliases": ["I'll manage it"], "is_group": "false", "recency_bonus": 0.03},
+            {"name": "Pammy 🤍", "chat_id": "2348010000002@c.us", "aliases": ["Pammy 🤍", "Pammy"], "is_group": "false", "recency_bonus": 0.04},
+            {"name": "Pami FUTMinna", "chat_id": "2348010000003@c.us", "aliases": ["Pami FUTMinna"], "is_group": "false", "recency_bonus": 0.02},
+            {"name": "David", "chat_id": "2348010000004@c.us", "aliases": ["David"], "is_group": "false", "recency_bonus": 0.03},
+        ]
+
+        async def _fake_dir(ctx):
+            return fake_directory
+
+        async def _fake_send(endpoint, chat_id, text, ctx, simulate_typing=False):
+            sent_payloads.append({"chat_id": chat_id, "text": text})
+            return ToolResult(ok=True, data={"chat_id": chat_id}, summary="Sent via mock WAHA.")
+
+        waha._fetch_all_dm_directory = _fake_dir  # type: ignore[method-assign]
+        waha._send_waha_text = _fake_send  # type: ignore[method-assign]
+
+        # 1. Punctuation-normalized exact match ("ill manage it" -> "I'll manage it") queues verified Approval Card directly!
+        e1 = _sse(client, headers, "can you message ill manage it on whatsapp telling him Happy Christmas!")
+        assert "approval_card" in e1
+        assert "I'll manage it (2348010000001@c.us)" in e1["approval_card"]["approval"]["draft_text"]
+        assert len(sent_payloads) == 0
+
+        # 2. Fuzzy contact ("pamify") -> NEVER queues broken card; opens Follow-Up with Top-5 ranked contacts!
+        e2 = _sse(client, headers, "can you message pamify on whaatsapp telling him happy christmas")
+        assert "approval_card" not in e2, "Must NOT queue broken Approval Card before contact is resolved!"
+        assert "followup_card" in e2
+        fu = e2["followup_card"]["followup"]
+        assert any("Pammy" in opt for opt in fu["options"])
+        sid = fu["session_id"]
+
+        # 3. User picks Pammy from Top-5 -> immediately queues verified Approval Card -> Approve sends!
+        pick_opt = next(opt for opt in fu["options"] if "Pammy" in opt)
+        e3 = _sse(client, headers, f"/followup Selected: {pick_opt}", session_id=sid)
+        assert "approval_card" in e3
+        ap_id = e3["approval_card"]["approval"]["id"]
+        assert "2348010000002@c.us" in e3["approval_card"]["approval"]["draft_text"]
+        r_ok = client.post(f"/v1/approvals/{ap_id}/resolve", json={"action": "approve"}, headers=headers)
+        assert r_ok.status_code == 200
+        assert len(sent_payloads) == 1
+        assert sent_payloads[0]["chat_id"] == "2348010000002@c.us"
+        assert sent_payloads[0]["text"].lower() == "happy christmas"
+
+        # 4. Channel-unspecified ("message David saying Happy Christmas") asks WhatsApp vs Email!
+        e4 = _sse(client, headers, "message David saying Happy Christmas")
+        assert "followup_card" in e4
+        fu_ch = e4["followup_card"]["followup"]
+        assert any("WhatsApp" in o for o in fu_ch["options"])
+        assert any("Email" in o for o in fu_ch["options"])
+        e5 = _sse(client, headers, "/followup Selected: (Recommended) WhatsApp", session_id=fu_ch["session_id"])
+        assert "approval_card" in e5
+        assert "2348010000004@c.us" in e5["approval_card"]["approval"]["draft_text"]
+
+        # 5. Missing message text ("can you message David on whatsapp for me") asks what to tell him!
+        e6 = _sse(client, headers, "can you message David on whatsapp for me")
+        assert "followup_card" in e6
+        assert "approval_card" not in e6
+        fu_txt = e6["followup_card"]["followup"]
+        assert "David" in fu_txt["question"]
+        e7 = _sse(client, headers, "Merry Christmas bro!", session_id=fu_txt["session_id"])
+        assert "approval_card" in e7
+        assert "Merry Christmas bro!" in e7["approval_card"]["approval"]["draft_text"]

@@ -446,7 +446,7 @@ class TiaraOrchestrator:
         ):
             return "google_calendar", cleaned
 
-        # 6b. Personal WhatsApp Digest OR Escalation-First Send/Reply intent
+        # 6b. Personal WhatsApp Digest OR Outbound Messaging (WhatsApp OR channel-unspecified -> asks WhatsApp vs Email!)
         if "waha_whatsapp" in self.registry.diadems:
             if re.search(
                 r"\b(summarize\s+my\s+whatsapp|whatsapp\s+(?:summary|digest|messages?|inbox)|any\s+urgent\s+whatsapp)\b",
@@ -454,11 +454,18 @@ class TiaraOrchestrator:
             ):
                 return "waha_whatsapp", "summarize_inbox"
             if re.search(
-                r"\b((?:message|text|tell|send\s+(?:a\s+)?whatsapp(?:\s+message)?\s+to|reply\s+to)\s+.+\s+on\s+whatsapp|"
-                r"whatsapp\s+(?:message|text|reply\s+to)\s+\S+)\b",
+                r"\b(?:message|text|dm|tell|reply\s+to|send\s+(?:a\s+)?(?:wh?a+t?s?a+p+p?|message)\s+to)\s+.+?\s+on\s+wh?a+t?s?a+p+p?\b|"
+                r"\bwh?a+t?s?a+p+p?\s+(?:message|text|reply\s+to)\s+\S+",
                 low,
             ):
-                return "waha_whatsapp", cleaned
+                return "__message_dispatch__", cleaned
+            # Channel-unspecified outbound message ("can you message pamify telling him...", "text David I'm on my way")
+            if re.match(
+                r"^(?:(?:can\s+you|could\s+you|please|help\s+me)\s+)?"
+                r"(?:message|text|dm|send\s+(?:a\s+)?message\s+to)\s+[a-z0-9]",
+                low,
+            ) and not _EMAIL_ADDR_RE.search(cleaned):
+                return "__message_dispatch__", cleaned
 
         # 6c. Signal Sniper 24/7 Watch intent
         if "signal_sniper" in self.registry.diadems and re.search(
@@ -640,6 +647,12 @@ class TiaraOrchestrator:
                 slash_diadem, slash_body = sem_diadem, cleaned
 
         ctx = self._make_ctx(db)
+
+        if slash_diadem == "__message_dispatch__":
+            res = await self._handle_message_dispatch(db=db, raw_text=cleaned, ctx=ctx)
+            db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=res["reply"]))
+            await db.commit()
+            return res
 
         if slash_diadem == "__followup__":
             res = await self._run_followup_turn(
@@ -1256,6 +1269,20 @@ class TiaraOrchestrator:
             return None
         args = parsed.get("args") if isinstance(parsed.get("args"), dict) else {}
 
+        # Safety Net: NEVER queue an unresolved WhatsApp contact into an Approval Card!
+        if full_tool == "waha_whatsapp.send_personal_reply":
+            raw_target = str(args.get("chat_id") or args.get("contact_name") or "").strip()
+            raw_msg = str(args.get("text") or "").strip()
+            if not raw_target.endswith(("@c.us", "@lid")):
+                return await self._handle_message_dispatch(
+                    db=db,
+                    raw_text=user_prompt,
+                    ctx=ctx,
+                    override_recipient=raw_target,
+                    override_message=raw_msg,
+                    channel_hint="whatsapp",
+                )
+
         outcome = await self.registry.execute_with_policy(
             full_tool_name=full_tool,
             args=args,
@@ -1372,15 +1399,29 @@ class TiaraOrchestrator:
         user_prompt = extracted_prompt or (f"Help me with {scoped_diadem}." if scoped_diadem else cleaned)
 
         # Emit immediate status frame so reverse proxies & clients know SSE is alive
-        _status_label = {"__plan__": "Planning", "__followup__": "Thinking through follow-ups"}.get(
-            scoped_diadem or "", f"Thinking with {scoped_diadem}" if scoped_diadem else "Thinking"
-        )
+        _status_label = {
+            "__plan__": "Planning",
+            "__followup__": "Thinking through follow-ups",
+            "__message_dispatch__": "Resolving contact & channel",
+        }.get(scoped_diadem or "", f"Thinking with {scoped_diadem}" if scoped_diadem else "Thinking")
         yield f"data: {json.dumps({'type': 'status', 'text': _status_label + '…'}, ensure_ascii=False)}\n\n"
 
         db.add(MessageLog(channel=channel, direction="inbound", sender=self.settings.owner_name, content=cleaned))
         await db.commit()
 
         ctx = self._make_ctx(db)
+
+        if scoped_diadem == "__message_dispatch__":
+            yield f"data: {json.dumps({'type': 'tool_start', 'diadem': 'waha_whatsapp', 'tool': 'resolve_contact'}, ensure_ascii=False)}\n\n"
+            res = await self._handle_message_dispatch(db=db, raw_text=cleaned, ctx=ctx)
+            if res.get("followup_card"):
+                yield f"data: {json.dumps({'type': 'followup_card', 'followup': res['followup_card']}, ensure_ascii=False)}\n\n"
+            if res.get("approval_card"):
+                yield f"data: {json.dumps({'type': 'approval_card', 'approval': res['approval_card']}, ensure_ascii=False)}\n\n"
+            db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=res["reply"]))
+            await db.commit()
+            yield f"data: {json.dumps({'type': 'done', **res}, ensure_ascii=False)}\n\n"
+            return
 
         # Instant deterministic fast-paths (0ms LLM wait) for unambiguous commands:
         # 1) `/briefing`, 2) `/dump` Brain Dump Orchestrator, 3) explicit `/notes Title: Body`, 4) direct `/tasks ...`
@@ -1399,6 +1440,8 @@ class TiaraOrchestrator:
                 yield f"data: {json.dumps({'type': 'plan_card', 'plan': res['plan_card']}, ensure_ascii=False)}\n\n"
             if res.get("followup_card"):
                 yield f"data: {json.dumps({'type': 'followup_card', 'followup': res['followup_card']}, ensure_ascii=False)}\n\n"
+            if res.get("approval_card"):
+                yield f"data: {json.dumps({'type': 'approval_card', 'approval': res['approval_card']}, ensure_ascii=False)}\n\n"
             db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=res["reply"]))
             await db.commit()
             yield f"data: {json.dumps({'type': 'done', **res}, ensure_ascii=False)}\n\n"
@@ -1804,6 +1847,289 @@ class TiaraOrchestrator:
 
         return "\n\n".join(parts)
 
+    @staticmethod
+    def _parse_outbound_message_request(raw_text: str) -> tuple[str, str, str | None]:
+        """Extract `(recipient, message_body, channel_hint)` from natural outbound messaging prompts
+        (handles typos like 'whaatsapp' and channel-unspecified prompts like 'message pamify happy christmas')."""
+        s = (raw_text or "").strip()
+        channel_hint: str | None = None
+        if re.search(r"(?i)\bwh?a+t?s?a+p+p?\b", s):
+            channel_hint = "whatsapp"
+        elif re.search(r"(?i)\b(e-?mail|gmail)\b", s) or _EMAIL_ADDR_RE.search(s):
+            channel_hint = "email"
+
+        # Strip leading politeness & verb ("can you message ...", "please text ...", "send a message to ...")
+        body = re.sub(
+            r"(?i)^(?:(?:can\s+you|could\s+you|please|help\s+me)\s+)?"
+            r"(?:send\s+(?:a\s+)?(?:wh?a+t?s?a+p+p?|message)\s+to|reply\s+to|message|text|dm|tell)\s+",
+            "",
+            s,
+        ).strip()
+        # Remove trailing "for me" / "for e"
+        body = re.sub(r"(?i)\s+for\s+(?:me|e)\s*[.!?]*$", "", body).strip()
+
+        # Split recipient vs message content using common connectors
+        msg_body = ""
+        recipient = body
+        m_split = re.search(
+            r"(?i)(?:\s+on\s+wh?a+t?s?a+p+p?)?\s*(?:[:,]\s*|\s+(?:telling\s+(?:him|her|them)|saying|to\s+say|that)\s+)(.+)$",
+            body,
+        )
+        if m_split:
+            recipient = body[: m_split.start()].strip()
+            msg_body = m_split.group(1).strip()
+        else:
+            recipient = re.sub(r"(?i)\s+on\s+wh?a+t?s?a+p+p?\b.*$", "", body).strip()
+
+        recipient = re.sub(r"(?i)\s+on\s+wh?a+t?s?a+p+p?\b", "", recipient).strip(" ,.-:")
+        msg_body = re.sub(r"(?i)^(?:on\s+wh?a+t?s?a+p+p?\s*)", "", msg_body).strip()
+        return recipient, msg_body, channel_hint
+
+    async def _queue_verified_whatsapp_approval(
+        self,
+        db: AsyncSession,
+        ctx: DiademContext,
+        contact_name: str,
+        chat_id: str,
+        message_text: str,
+        original_prompt: str,
+    ) -> dict[str, Any]:
+        """Queue an Escalation-First WhatsApp Approval Card ONLY after verifying a real `@c.us`/`@lid` JID."""
+        args = {"chat_id": chat_id, "contact_name": contact_name, "text": message_text}
+        pretty_draft = _format_approval_draft("send_personal_reply", args)
+        outcome = await self.registry.execute_with_policy(
+            full_tool_name="waha_whatsapp.send_personal_reply",
+            args=args,
+            ctx=ctx,
+            draft_text=pretty_draft,
+            context_messages=[{"role": "user", "content": original_prompt}],
+            is_owner_initiated=True,
+        )
+        approval_card = None
+        if outcome.get("status") == "queued_for_approval":
+            approval_card = {
+                "id": outcome.get("approval_id", ""),
+                "short_code": outcome.get("short_code", ""),
+                "diadem_name": "waha_whatsapp",
+                "tool_name": "send_personal_reply",
+                "draft_text": pretty_draft,
+                "risk_tier": outcome.get("tier", "draft_approve"),
+                "reason": outcome.get("reason", "Requires your approval."),
+                "status": "pending",
+            }
+            reply = f"Drafted WhatsApp message to **{contact_name}** (`{approval_card['short_code']}`). Review and tap **Approve** to send."
+        else:
+            res_obj = outcome.get("result") if isinstance(outcome.get("result"), dict) else {}
+            reply = str(res_obj.get("error") or res_obj.get("summary") or "Could not queue WhatsApp message.")
+        return {
+            "reply": reply,
+            "learned_fact_key": None,
+            "tool_result": outcome,
+            "diadem_action": None,
+            "ui_card": None,
+            "approval_card": approval_card,
+        }
+
+    async def _handle_message_dispatch(
+        self,
+        db: AsyncSession,
+        raw_text: str,
+        ctx: DiademContext,
+        override_recipient: str | None = None,
+        override_message: str | None = None,
+        channel_hint: str | None = None,
+    ) -> dict[str, Any]:
+        """Dynamic Pre-Queue Messaging Dispatcher:
+        1. If channel (WhatsApp vs Email) is unspecified -> Follow-Up asks which channel.
+        2. For WhatsApp -> runs fuzzy + punctuation-normalized contact ranking BEFORE queueing!
+           - Exact single DM match -> queues verified Approval Card (or asks message text if missing).
+           - Ambiguous/fuzzy/no exact match -> opens Follow-Up with Top 5 ranked contacts to pick from!
+           - Group chat (`@g.us`) -> strictly blocked."""
+        parsed_recipient, parsed_msg, parsed_ch = self._parse_outbound_message_request(raw_text)
+        recipient = (override_recipient if override_recipient is not None else parsed_recipient).strip()
+        msg_text = (override_message if override_message is not None else parsed_msg).strip()
+        ch = channel_hint or parsed_ch
+
+        if not recipient:
+            return {
+                "reply": "Who would you like me to message, and what should I say?",
+                "learned_fact_key": None,
+                "followup_card": None,
+                "ui_card": None,
+                "approval_card": None,
+            }
+
+        # 1. Channel unspecified -> proactively ask WhatsApp vs Email via FollowUpSession!
+        if ch is None:
+            await self._park_open_followup_sessions(db, status="parked")
+            sess = FollowUpSession(
+                goal=raw_text,
+                qa_pairs_json=[{"meta": {"recipient": recipient, "message": msg_text}}],
+                asked_questions_json=[f"Which platform should I use to message {recipient}?"],
+                deliverable_kind="msg_channel",
+                status="awaiting_answer",
+            )
+            db.add(sess)
+            await db.commit()
+            await db.refresh(sess)
+            q = f"Which platform should I use to message **{recipient}**?"
+            return {
+                "reply": q,
+                "learned_fact_key": None,
+                "followup_card": {
+                    "session_id": sess.id,
+                    "question": q,
+                    "options": ["(Recommended) WhatsApp", "Email"],
+                    "focus_dimension": "Message Channel",
+                    "gaps_remaining": 1,
+                    "ready_for_plan": False,
+                    "round": 1,
+                    "proactive": True,
+                },
+                "ui_card": None,
+                "approval_card": None,
+            }
+
+        # 2. Email path
+        if ch == "email":
+            mem_block = await self.memory.build_context_block(db, query=raw_text)
+            em_res = await self._execute_scoped_diadem_with_llm(
+                db=db,
+                scoped_diadem="email",
+                user_prompt=f"Draft and send an email to {recipient}: {msg_text or raw_text}",
+                mem_block=mem_block,
+                ctx=ctx,
+            )
+            if em_res is not None:
+                return em_res
+            return {
+                "reply": f"Please share **{recipient}**'s email address so I can draft the email for your approval.",
+                "learned_fact_key": None,
+                "ui_card": None,
+                "approval_card": None,
+            }
+
+        # 3. WhatsApp path: fuzzy + punctuation-normalized contact ranking BEFORE queueing!
+        waha = self.registry.diadems.get("waha_whatsapp")
+        if waha is None:
+            return {
+                "reply": "WhatsApp Diadem is not enabled.",
+                "learned_fact_key": None,
+                "ui_card": None,
+                "approval_card": None,
+            }
+
+        exact, top_candidates = await waha.search_dm_contacts_ranked(recipient, ctx, top_k=5)
+        if exact is not None and exact.get("is_group") == "true":
+            return {
+                "reply": f"Sending to WhatsApp group chat **{exact['name']}** is strictly blocked by your safety policy.",
+                "learned_fact_key": None,
+                "ui_card": None,
+                "approval_card": None,
+            }
+
+        # No unambiguous exact match -> NEVER queue a broken Approval Card; ask user to pick from Top 5!
+        if exact is None:
+            await self._park_open_followup_sessions(db, status="parked")
+            opts: list[str] = []
+            for i, cand in enumerate(top_candidates[:5]):
+                jid_short = str(cand["chat_id"]).split("@", 1)[0]
+                label = f"{cand['name']} ({jid_short})" if cand["name"] != jid_short else jid_short
+                if i == 0 and float(cand.get("score") or 0) >= 0.55:
+                    label = f"(Recommended) {label}"
+                opts.append(label)
+
+            if opts:
+                q = f"I couldn't find an exact WhatsApp match for **{recipient}**. Pick the closest contact below (or reply with their phone number):"
+            else:
+                q = f"I couldn't find **{recipient}** in your synced WhatsApp contacts yet. Reply with their phone number (e.g. `23480...`) and I'll queue the message for your approval."
+
+            sess = FollowUpSession(
+                goal=raw_text,
+                qa_pairs_json=[
+                    {
+                        "meta": {
+                            "recipient": recipient,
+                            "message": msg_text,
+                            "candidates": top_candidates[:5],
+                        }
+                    }
+                ],
+                asked_questions_json=[q],
+                deliverable_kind="whatsapp_pick_contact",
+                status="awaiting_answer",
+            )
+            db.add(sess)
+            await db.commit()
+            await db.refresh(sess)
+            return {
+                "reply": q,
+                "learned_fact_key": None,
+                "followup_card": {
+                    "session_id": sess.id,
+                    "question": q,
+                    "options": opts,
+                    "focus_dimension": "Pick Contact",
+                    "gaps_remaining": 1 if msg_text else 2,
+                    "ready_for_plan": False,
+                    "round": 1,
+                    "proactive": True,
+                },
+                "ui_card": None,
+                "approval_card": None,
+            }
+
+        # Exact contact resolved! If message text wasn't specified, ask what to tell them instead of inventing fluff!
+        if not msg_text:
+            await self._park_open_followup_sessions(db, status="parked")
+            q = f"What would you like me to tell **{exact['name']}** on WhatsApp?"
+            sess = FollowUpSession(
+                goal=raw_text,
+                qa_pairs_json=[
+                    {
+                        "meta": {
+                            "contact_name": exact["name"],
+                            "chat_id": exact["chat_id"],
+                        }
+                    }
+                ],
+                asked_questions_json=[q],
+                deliverable_kind="whatsapp_need_text",
+                status="awaiting_answer",
+            )
+            db.add(sess)
+            await db.commit()
+            await db.refresh(sess)
+            return {
+                "reply": q,
+                "learned_fact_key": None,
+                "followup_card": {
+                    "session_id": sess.id,
+                    "question": q,
+                    "options": [
+                        "(Recommended) Happy Christmas!",
+                        "Hey, just checking in — how are you doing?",
+                        "Let's catch up when you're free",
+                    ],
+                    "focus_dimension": "Message Text",
+                    "gaps_remaining": 1,
+                    "ready_for_plan": False,
+                    "round": 1,
+                    "proactive": True,
+                },
+                "ui_card": None,
+                "approval_card": None,
+            }
+
+        return await self._queue_verified_whatsapp_approval(
+            db=db,
+            ctx=ctx,
+            contact_name=exact["name"],
+            chat_id=exact["chat_id"],
+            message_text=msg_text,
+            original_prompt=raw_text,
+        )
+
     async def _run_followup_turn(
         self,
         db: AsyncSession,
@@ -1816,12 +2142,96 @@ class TiaraOrchestrator:
     ) -> dict[str, Any]:
         """Stateful Adaptive Follow-Up Coordinator (LangGraph interrupt/resume + anti-noodling):
         - Persists `FollowUpSession` in DB (zero history regex guessing).
+        - Handles interactive messaging disambiguation (`msg_channel`, `whatsapp_pick_contact`, `whatsapp_need_text`).
         - Uses `fastembed` cosine similarity (`>= 0.82`) to intercept semantic duplicate questions.
         - Dynamically asks 1..6 questions purely as needed and marks the session `completed` on handoff."""
         MAX_FOLLOWUP_ROUNDS = 6
         ans_prefix_re = re.compile(r"(?i)^(?:selected|answer)\s*:\s*")
         fu_prefix_re = re.compile(r"(?i)^/(?:followup|follow_up)\b\s*")
         raw_body = (extracted_prompt if extracted_prompt is not None else fu_prefix_re.sub("", cleaned)).strip()
+
+        # Fast structured resume for interactive messaging Follow-Up sessions!
+        if session is not None and session.deliverable_kind in (
+            "msg_channel",
+            "whatsapp_pick_contact",
+            "whatsapp_need_text",
+        ):
+            answer = ans_prefix_re.sub("", raw_body).strip()
+            answer_clean = re.sub(r"(?i)^\(recommended\)\s*", "", answer).strip()
+            meta = {}
+            for entry in session.qa_pairs_json or []:
+                if isinstance(entry, dict) and isinstance(entry.get("meta"), dict):
+                    meta = dict(entry["meta"])
+                    break
+            session.status = "completed"
+            await db.commit()
+
+            if session.deliverable_kind == "msg_channel":
+                chosen_ch = "email" if "email" in answer_clean.lower() or "mail" in answer_clean.lower() else "whatsapp"
+                return await self._handle_message_dispatch(
+                    db=db,
+                    raw_text=session.goal,
+                    ctx=ctx,
+                    override_recipient=str(meta.get("recipient") or ""),
+                    override_message=str(meta.get("message") or ""),
+                    channel_hint=chosen_ch,
+                )
+
+            if session.deliverable_kind == "whatsapp_pick_contact":
+                candidates = meta.get("candidates") if isinstance(meta.get("candidates"), list) else []
+                picked: dict[str, Any] | None = None
+                ans_low = answer_clean.lower()
+                for c in candidates:
+                    if not isinstance(c, dict):
+                        continue
+                    jid_short = str(c.get("chat_id") or "").split("@", 1)[0]
+                    if (jid_short and jid_short in answer_clean) or (
+                        str(c.get("name") or "").lower() and str(c.get("name") or "").lower() in ans_low
+                    ):
+                        picked = c
+                        break
+                if picked is None:
+                    digits = "".join(ch for ch in answer_clean if ch.isdigit())
+                    if len(digits) >= 10:
+                        picked = {"name": answer_clean, "chat_id": f"{digits}@c.us"}
+                if picked is None:
+                    # Re-run fuzzy search on the new name the user typed
+                    return await self._handle_message_dispatch(
+                        db=db,
+                        raw_text=session.goal,
+                        ctx=ctx,
+                        override_recipient=answer_clean,
+                        override_message=str(meta.get("message") or ""),
+                        channel_hint="whatsapp",
+                    )
+                pending_msg = str(meta.get("message") or "").strip()
+                if not pending_msg:
+                    return await self._handle_message_dispatch(
+                        db=db,
+                        raw_text=session.goal,
+                        ctx=ctx,
+                        override_recipient=str(picked["chat_id"]),
+                        override_message="",
+                        channel_hint="whatsapp",
+                    )
+                return await self._queue_verified_whatsapp_approval(
+                    db=db,
+                    ctx=ctx,
+                    contact_name=str(picked.get("name") or picked["chat_id"]),
+                    chat_id=str(picked["chat_id"]),
+                    message_text=pending_msg,
+                    original_prompt=session.goal,
+                )
+
+            if session.deliverable_kind == "whatsapp_need_text":
+                return await self._queue_verified_whatsapp_approval(
+                    db=db,
+                    ctx=ctx,
+                    contact_name=str(meta.get("contact_name") or meta.get("chat_id") or ""),
+                    chat_id=str(meta.get("chat_id") or ""),
+                    message_text=answer_clean,
+                    original_prompt=session.goal,
+                )
 
         if session is None:
             goal = ans_prefix_re.sub("", raw_body).strip() or "my current priorities and schedule"
