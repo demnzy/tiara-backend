@@ -2163,17 +2163,21 @@ class TiaraOrchestrator:
 
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC (%A)")
         sys_p = (
-            f"You are Tiara, {self.settings.owner_name}'s Chief-of-Staff Planner (300L Mechatronics Engineering, FUTMinna, Minna, Nigeria; TZ: WAT).\n"
+            f"You are Tiara, {self.settings.owner_name}'s Chief-of-Staff Strategist & Planner (Mechatronics Engineering, FUTMinna, Minna, Nigeria; TZ: WAT).\n"
             f"Now: {now_iso}.\n"
-            "Design a genuinely smart, tailored 3 to 4 step executable plan grounded in [LIVE_CONTEXT] below.\n"
+            "Synthesize ALL clarifications gathered so far into a CONCRETE, ACTIONABLE plan grounded in [LIVE_CONTEXT].\n"
             "RULES:\n"
+            "- NEVER return a hollow 1-line title or generic fluff. Write a real, specific, ready-to-execute strategy in `plan_markdown` (150-300 words with concrete Markdown headings, bulleted tactics, timelines/milestones, and deliverables tailored to every clarification).\n"
+            "- Include 3 to 4 concrete executable `steps` (always include a `notetaker.save_note` step to save the full plan in Vault + 2-3 specific `tasks_calendar.create_task` or `google_calendar.create_event` steps with real titles and deadlines).\n"
             "- Respect existing calendar events in [LIVE_CONTEXT] — NEVER double-book.\n"
-            "- ONLY use `sourcing.web_search` if external info (routes, prices, tutorials) is genuinely needed.\n"
-            "- Keep JSON COMPACT (under 250 tokens total): short 1-sentence `overview`, short `title`, short `detail`, and concise `args`.\n"
+            "- ONLY use `sourcing.web_search` if external info (routes, prices, live facts) is genuinely needed.\n"
             "- Use exact `diadem` names: `tasks_calendar`, `google_calendar`, `notetaker`, `sourcing`, `email`, `waha_whatsapp`, `signal_sniper`.\n"
             "Output ONLY valid JSON in English:\n"
-            '{"title": "<short title>", "overview": "<1-2 sentence strategy>", "steps": [\n'
-            '  {"title": "<specific step>", "detail": "<short 1-line deliverable>", '
+            '{"title": "<short title>", '
+            '"overview": "<1-2 sentence executive summary>", '
+            '"plan_markdown": "<full concrete Markdown plan with ### headings, concrete tactics, timeline, and deliverables>", '
+            '"steps": [\n'
+            '  {"title": "<specific step>", "detail": "<concrete 1-line deliverable>", '
             '"diadem": "<diadem>", "tool": "<tool>", "args": {...}}\n'
             "]}\n"
             f"Tools:\n{compact_catalog}\n"
@@ -2181,11 +2185,12 @@ class TiaraOrchestrator:
         )
         msgs: list[dict[str, Any]] = [{"role": "system", "content": sys_p}]
         if history:
-            msgs.extend(history[-4:])
+            msgs.extend(history[-6:])
         msgs.append({"role": "user", "content": goal})
 
         title = f"Plan: {goal.splitlines()[0][:60]}"
         overview = ""
+        plan_markdown = ""
         steps: list[dict[str, Any]] = []
         try:
             parsed: dict[str, Any] | None = precomputed_plan
@@ -2193,8 +2198,8 @@ class TiaraOrchestrator:
                 raw = await self.llm.chat(
                     messages=msgs,
                     role="agent",
-                    temperature=0.22,
-                    max_tokens=420,
+                    temperature=0.25,
+                    max_tokens=950,
                     json_mode=True,
                     think=False,
                     allow_teacher=True,
@@ -2202,25 +2207,59 @@ class TiaraOrchestrator:
                 try:
                     parsed = json.loads(raw)
                 except json.JSONDecodeError:
-                    # Salvage completed step objects even if JSON clipped near the end
+                    # Brace-balanced salvage so nested `args: {...}` step objects are preserved even if JSON clips
                     t_m = re.search(r'"title"\s*:\s*"([^"]+)"', raw)
                     o_m = re.search(r'"overview"\s*:\s*"([^"]+)"', raw)
+                    pm_m = re.search(r'"plan_markdown"\s*:\s*"((?:[^"\\]|\\.)*)"', raw)
                     salvaged_steps = []
-                    for sm in re.finditer(r'\{[^{}]*"title"\s*:\s*"[^"]+"[^{}]*\}', raw):
-                        try:
-                            salvaged_steps.append(json.loads(sm.group(0)))
-                        except Exception:
-                            continue
-                    if salvaged_steps:
-                        parsed = {
-                            "title": t_m.group(1) if t_m else title,
-                            "overview": o_m.group(1) if o_m else "",
-                            "steps": salvaged_steps,
-                        }
+                    steps_pos = raw.find('"steps"')
+                    if steps_pos != -1:
+                        i = raw.find("[", steps_pos)
+                        while i != -1 and i < len(raw):
+                            start = raw.find("{", i)
+                            if start == -1:
+                                break
+                            depth, in_str, esc = 0, False, False
+                            end = -1
+                            for j in range(start, len(raw)):
+                                ch = raw[j]
+                                if esc:
+                                    esc = False
+                                    continue
+                                if ch == "\\" and in_str:
+                                    esc = True
+                                    continue
+                                if ch == '"':
+                                    in_str = not in_str
+                                    continue
+                                if not in_str:
+                                    if ch == "{":
+                                        depth += 1
+                                    elif ch == "}":
+                                        depth -= 1
+                                        if depth == 0:
+                                            end = j
+                                            break
+                            if end == -1:
+                                break
+                            try:
+                                obj = json.loads(raw[start : end + 1])
+                                if isinstance(obj, dict) and obj.get("title"):
+                                    salvaged_steps.append(obj)
+                            except Exception:
+                                pass
+                            i = end + 1
+                    parsed = {
+                        "title": t_m.group(1) if t_m else title,
+                        "overview": o_m.group(1) if o_m else "",
+                        "plan_markdown": json.loads(f'"{pm_m.group(1)}"') if pm_m else "",
+                        "steps": salvaged_steps,
+                    }
             if isinstance(parsed, dict):
                 if parsed.get("title"):
                     title = str(parsed["title"]).strip()[:180]
                 overview = str(parsed.get("overview") or "").strip()
+                plan_markdown = str(parsed.get("plan_markdown") or "").strip()
                 for idx, st in enumerate((parsed.get("steps") or [])[:5], start=1):
                     if not isinstance(st, dict):
                         continue
@@ -2250,10 +2289,13 @@ class TiaraOrchestrator:
                     if d_name not in self.registry.diadems:
                         if any(k in (step_title + " " + step_detail).lower() for k in ("note", "summary", "timetable", "vault", "outline")):
                             d_name, raw_t = "notetaker", "save_note"
-                            step_args = step_args or {"title": step_title or title, "markdown_body": step_detail or step_title, "tags": ["plan"]}
+                            step_args = step_args or {"title": step_title or title, "markdown_body": plan_markdown or step_detail or step_title, "tags": ["plan"]}
                         else:
                             d_name, raw_t = "tasks_calendar", "create_task"
                             step_args = step_args or {"title": step_title or f"Step {idx}", "due_text": "tomorrow", "priority": "high"}
+                    if d_name == "notetaker" and raw_t == "save_note" and plan_markdown:
+                        if len(str(step_args.get("markdown_body") or "")) < len(plan_markdown):
+                            step_args = {**step_args, "title": step_args.get("title") or title, "markdown_body": plan_markdown, "tags": step_args.get("tags") or ["plan"]}
                     is_write = not (
                         raw_t.startswith(("list_", "get_", "search_", "check_", "fetch_", "compile_", "summarize_", "read_"))
                         or raw_t in ("draft_reply_suggestion", "create_task", "save_note", "create_watch", "web_search", "research_and_save")
@@ -2274,6 +2316,23 @@ class TiaraOrchestrator:
                     )
         except Exception:
             steps = []
+
+        # Ensure every strategy plan saves the full concrete Markdown body to Vault if not already included
+        if plan_markdown and steps and not any(s.get("diadem") == "notetaker" for s in steps):
+            steps.append(
+                {
+                    "index": len(steps) + 1,
+                    "title": f"Save full strategy in Vault: {title[:45]}",
+                    "detail": "Persist the complete Markdown plan & deliverables in Notetaker.",
+                    "diadem": "notetaker",
+                    "tool": "save_note",
+                    "args": {"title": title, "markdown_body": plan_markdown, "tags": ["plan"]},
+                    "depends_on_previous": False,
+                    "requires_approval": False,
+                    "status": "pending",
+                    "summary": "",
+                }
+            )
 
         if not steps:
             steps = [
@@ -2328,7 +2387,8 @@ class TiaraOrchestrator:
         reply = (
             f"Drafted a **{len(steps)}-step plan** (`{plan.short_code}`) for **{plan.title}**."
             + (f"\n\n{overview}" if overview else "")
-            + "\n\nReview the steps below and tap **Execute Plan** when ready."
+            + (f"\n\n{plan_markdown}" if plan_markdown else "")
+            + "\n\nReview the executable steps below and tap **Execute Plan** when ready."
         )
         return {
             "reply": reply,
