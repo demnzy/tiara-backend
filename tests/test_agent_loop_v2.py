@@ -288,3 +288,46 @@ def test_agent_loop_v2_fast_path_skips_greetings(tmp_path: Path) -> None:
         resp = client.post("/v1/chat", json={"message": "hello titi"}, headers=headers)
         assert resp.status_code == 200
         assert "Hey Tobi" in resp.json()["reply"]
+
+
+def test_agent_loop_v2_imperative_command_escapes_stale_followup_and_lists_contacts(tmp_path: Path) -> None:
+    """Typing 'give me a list of all my whstapp contacts' while a stale FollowUpSession is open
+    MUST park the old session and call `waha_whatsapp.list_contacts` instead of searching for that sentence as a contact name."""
+    app, _, fake_llm = _make_test_app(tmp_path)
+
+    step = {"n": 0}
+
+    async def scripted_llm(messages, **kwargs):
+        step["n"] += 1
+        if step["n"] == 1:
+            return json.dumps({"action": "tool", "tool": "waha_whatsapp.list_contacts", "args": {"limit": 20}})
+        assert "Pammy" in messages[-1]["content"]
+        return json.dumps({"action": "respond", "reply": "Here are your WhatsApp contacts: Pammy, David."})
+
+    fake_llm.chat = scripted_llm
+
+    with TestClient(app) as client:
+        waha = app.state.registry.diadems["waha_whatsapp"]
+
+        async def fake_dir(ctx):
+            return [
+                {"name": "Pammy", "chat_id": "2348011112222@c.us", "aliases": ["Pammy"], "is_group": "false", "recency_bonus": 0.05},
+                {"name": "David", "chat_id": "2348033334444@c.us", "aliases": ["David"], "is_group": "false", "recency_bonus": 0.02},
+            ]
+
+        waha._fetch_all_dm_directory = fake_dir
+        headers = _auth_headers(client)
+
+        # Open a stale whatsapp_pick_contact FollowUpSession first
+        r0 = client.post("/v1/chat/stream", json={"message": "message unknownperson on whatsapp saying hi"}, headers=headers)
+        assert r0.status_code == 200
+        assert _parse_sse(r0.text)[-1]["followup_card"] is not None
+
+        # Now send a brand-new imperative command with a typo ('whstapp') without followup_session_id
+        r1 = client.post("/v1/chat/stream", json={"message": "give me a list of all my whstapp contacts"}, headers=headers)
+        assert r1.status_code == 200
+        ev1 = _parse_sse(r1.text)
+        tool_starts = [(e["diadem"], e["tool"]) for e in ev1 if e["type"] == "tool_start"]
+        assert ("waha_whatsapp", "list_contacts") in tool_starts
+        assert "Pammy" in ev1[-1]["reply"]
+

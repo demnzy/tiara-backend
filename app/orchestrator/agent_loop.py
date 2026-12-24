@@ -57,7 +57,7 @@ _ACTIONABLE_AGENT_RE = re.compile(
     r"save\s+.+\s+note|take\s+a\s+note|make\s+a\s+note|create\s+a\s+note|search\s+(?:my\s+)?notes|find\s+(?:my\s+)?notes|my\s+vault|"
     r"unread\s+emails?|check\s+(?:my\s+)?(?:email|emails|inbox)|search\s+(?:my\s+)?emails?|send\s+(?:an?\s+)?email|email\s+\S+|reply\s+to\s+email|"
     r"on\s+my\s+calendar|google\s+calendar|check\s+(?:my\s+)?schedule|am\s+i\s+free|schedule\s+(?:a|an|my)\s+|create\s+(?:a|an)\s+(?:event|meeting)|book\s+(?:a|an)\s+|"
-    r"wh?a+t?s?a+p+p?|message\s+\S+|text\s+\S+|dm\s+\S+|send\s+(?:a\s+)?message|"
+    r"wh?a+t?s?a+p+p?|whstapp|whatsap|whatsapp\s+contacts?|my\s+contacts|message\s+\S+|text\s+\S+|dm\s+\S+|send\s+(?:a\s+)?message|"
     r"search\s+(?:the\s+)?(?:web|online|google)|look\s+up\s+online|web\s+search|research\s+|latest\s+news|exchange\s+rate|weather\s+in|"
     r"watch\s+https?://|monitor\s+https?://|signal\s+sniper|my\s+watches"
     r")\b"
@@ -214,6 +214,9 @@ def _compact_observation(tool_name: str, outcome: dict[str, Any]) -> str:
         elif cands:
             top_s = "; ".join(f"{c.get('name')} ({c.get('chat_id')})" for c in cands[:5])
             extra = f" | candidates=[{top_s}]"
+    elif tool_name == "waha_whatsapp.list_contacts" and data.get("contacts"):
+        c_s = "; ".join(f"{c.get('name')} ({str(c.get('chat_id', '')).split('@', 1)[0]})" for c in data["contacts"][:20])
+        extra = f" | total={data.get('total', len(data['contacts']))} contacts=[{c_s}]"
     elif tool_name == "google_calendar.list_events" and data.get("events"):
         ev_s = "; ".join(
             f"{e.get('summary')} @ {e.get('start_display') or e.get('start')}"

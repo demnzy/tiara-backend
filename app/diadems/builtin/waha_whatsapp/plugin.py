@@ -333,6 +333,18 @@ class WAHAWhatsAppDiadem(BaseDiadem):
             ),
             ToolSpec(
                 diadem_name=self.name,
+                name="list_contacts",
+                description="Read-only: list Tobi's synced 1-on-1 WhatsApp DM contacts (names and phone/chat IDs, excluding group chats).",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "limit": {"type": "integer", "description": "Max contacts to return (default 40)"},
+                    },
+                },
+                default_tier=self.get_tool_default_tier("list_contacts"),
+            ),
+            ToolSpec(
+                diadem_name=self.name,
                 name="draft_reply_suggestion",
                 description="Read-only: read recent messages from a contact and draft a natural reply in Tobi's voice for copy/paste (NEVER sends automatically).",
                 input_schema={
@@ -479,6 +491,38 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                     "exact_match": exact,
                     "candidates": candidates,
                     "count": len(candidates),
+                },
+                summary="\n".join(lines),
+            )
+
+        if tool_name == "list_contacts":
+            limit = max(1, min(150, int(args.get("limit") or 40)))
+            directory = await self._fetch_all_dm_directory(ctx)
+            # Prioritize named contacts & recent chats first
+            directory.sort(
+                key=lambda x: (
+                    0 if x["name"] != x["chat_id"] else 1,
+                    -float(x.get("recency_bonus") or 0.0),
+                    x["name"].lower(),
+                )
+            )
+            shown = directory[:limit]
+            if not shown:
+                return ToolResult(
+                    ok=True,
+                    data={"contacts": [], "total": 0},
+                    summary="No synced 1-on-1 WhatsApp DM contacts found yet. Make sure WAHA is paired in Diadem Studio.",
+                )
+            lines = [f"Found **{len(directory)}** WhatsApp DM contacts (showing top {len(shown)}):"]
+            for c in shown:
+                short_id = str(c["chat_id"]).split("@", 1)[0]
+                label = f"{c['name']} (`{short_id}`)" if c["name"] != short_id else f"`{short_id}`"
+                lines.append(f"- {label}")
+            return ToolResult(
+                ok=True,
+                data={
+                    "contacts": [{"name": c["name"], "chat_id": c["chat_id"]} for c in shown],
+                    "total": len(directory),
                 },
                 summary="\n".join(lines),
             )

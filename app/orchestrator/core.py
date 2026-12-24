@@ -359,6 +359,20 @@ class TiaraOrchestrator:
                 return None, cleaned, None, False
 
             if not followup_session_id:
+                # Escape & park an implicit open session when the user issues a brand-new imperative command
+                # (e.g. "give me a list of all my whatsapp contacts", "show my tasks", "check my email")
+                looks_new_command = bool(
+                    re.match(
+                        r"(?i)^(?:give\s+me|list|show\s+(?:me|all)|get\s+(?:me|my)|check\s+my|find\s+my|search\s+my|"
+                        r"summarize\s+my|create\s+a|add\s+a|schedule\s+a|remind\s+me)\b",
+                        cleaned,
+                    )
+                )
+                if looks_new_command and len(cleaned.split()) >= 3:
+                    session.status = "parked"
+                    await db.commit()
+                    return None, cleaned, None, False
+
                 # Semantic topic-pivot check on standalone questions (e.g. "What is my CGPA?" mid-interview)
                 looks_standalone_q = cleaned.endswith("?") or bool(
                     re.match(r"(?i)^(?:what\s+is|who\s+is|how\s+does|explain|tell\s+me\s+about|did\s+i)\b", cleaned)

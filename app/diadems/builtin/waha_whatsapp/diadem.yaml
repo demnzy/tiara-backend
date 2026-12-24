@@ -19,5 +19,7 @@ tools:
     default_tier: auto_act
   search_contacts:
     default_tier: auto_act
+  list_contacts:
+    default_tier: auto_act
   draft_reply_suggestion:
     default_tier: auto_act
