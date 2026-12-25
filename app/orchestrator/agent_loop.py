@@ -14,6 +14,7 @@ Designed specifically for local 8B models (`tiara-agent-v6-8b`) on CPU-only EC2:
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+import asyncio
 from datetime import datetime, timezone
 import json
 import math
@@ -30,8 +31,13 @@ from app.diadems.registry import DiademRegistry
 from app.llm.client import DualModelClient
 from app.memory.service import MemoryService
 
-MAX_REACT_STEPS = 5
-MAX_AGENT_ASK_ROUNDS = 4
+MAX_REACT_STEPS = 6
+MAX_AGENT_ASK_ROUNDS = 5
+
+_ASSISTANT_ASKING_RE = re.compile(
+    r"(?i)(?:\?\s*$|please\s+(?:specify|provide|share|tell\s+me|let\s+me\s+know)|"
+    r"who\s+would\s+you\s+like|which\s+(?:contact|platform|one|task|note)|what\s+would\s+you\s+like\s+me\s+to)"
+)
 
 _READ_PREFIXES = (
     "list_",
@@ -177,7 +183,9 @@ def _parse_react_step(raw: str, available_tools: list[ToolSpec]) -> dict[str, An
 
     action = str(parsed.get("action") or "").strip().lower()
     if not action:
-        if parsed.get("tool"):
+        if isinstance(parsed.get("calls"), list) and parsed["calls"]:
+            action = "tools"
+        elif parsed.get("tool"):
             action = "tool"
         elif parsed.get("question"):
             action = "ask_user"
@@ -185,6 +193,30 @@ def _parse_react_step(raw: str, available_tools: list[ToolSpec]) -> dict[str, An
             action = "respond"
         else:
             action = "respond"
+
+    if action in ("tools", "parallel", "batch", "tool_calls"):
+        raw_calls = parsed.get("calls") or parsed.get("tools") or []
+        norm_calls: list[dict[str, Any]] = []
+        if isinstance(raw_calls, list):
+            for c in raw_calls[:4]:
+                if not isinstance(c, dict):
+                    continue
+                rt = re.sub(r"\(\s*\)$", "", str(c.get("tool") or c.get("tool_name") or "").strip()).replace("__", ".", 1)
+                if rt.lower() in ("", "none", "null"):
+                    continue
+                if "." not in rt:
+                    for spec in available_tools:
+                        if spec.name == rt:
+                            rt = spec.full_name
+                            break
+                norm_calls.append({"tool": rt, "args": c.get("args") if isinstance(c.get("args"), dict) else {}})
+        if norm_calls:
+            return {
+                "action": "tools",
+                "calls": norm_calls,
+                "thought": str(parsed.get("thought") or "").strip()[:160],
+            }
+        return {"action": "respond", "reply": ""}
 
     if action in ("call", "tool_call", "use_tool", "execute"):
         action = "tool"
@@ -304,9 +336,10 @@ def should_use_agent_loop(
     scoped_diadem: str | None = None,
     surface_context: dict[str, Any] | None = None,
     is_quoted_or_draft: bool = False,
+    history: list[dict[str, str]] | None = None,
 ) -> bool:
-    """Fast-path gate: engage Multi-Step ReAct Agent Loop v2 ONLY for actionable / tool-requiring turns,
-    so pure greetings, browser-surface drafts, and memory Q&A stay blazingly fast."""
+    """Fast-path gate: engage Multi-Step ReAct Agent Loop v2 for actionable, multi-turn continuation,
+    or tool-requiring turns while keeping pure greetings, browser-surface drafts, and bio Q&A blazingly fast."""
     if not cleaned:
         return False
     if _GREETING_ONLY_RE.match(cleaned):
@@ -321,6 +354,14 @@ def should_use_agent_loop(
         return True
     if _ACTIONABLE_AGENT_RE.search(cleaned):
         return True
+    # Multi-turn short-reply continuation: if the previous assistant turn asked for missing info
+    # (e.g. "Who would you like to send the message to?" -> user replies "pamify"), stay inside Agent Loop v2!
+    if history and len(cleaned.split()) <= 14:
+        last_asst = next((m.get("content", "") for m in reversed(history) if m.get("role") == "assistant"), "")
+        prev_user = next((m.get("content", "") for m in reversed(history) if m.get("role") == "user" and m.get("content", "").strip() != cleaned), "")
+        if last_asst and _ASSISTANT_ASKING_RE.search(last_asst.strip()):
+            if _ACTIONABLE_AGENT_RE.search(prev_user) or _ACTIONABLE_AGENT_RE.search(last_asst):
+                return True
     return False
 
 
@@ -602,8 +643,19 @@ class TiaraAgentLoop:
             resume_session.updated_at = datetime.now(timezone.utc)
             await db.commit()
 
+        # Contextualize short replies (e.g. "pamify" after "Who would you like to send the message to?")
+        # so Top-K semantic tool retrieval & the ReAct loop preserve full multi-turn intent!
+        hist_ctx_for_retrieval = ""
+        if history and not resume_session and len(effective_goal.split()) <= 12:
+            last_asst = next((m.get("content", "") for m in reversed(history) if m.get("role") == "assistant"), "")
+            prev_user = next((m.get("content", "") for m in reversed(history) if m.get("role") == "user" and m.get("content", "").strip() != effective_goal), "")
+            if last_asst and _ASSISTANT_ASKING_RE.search(last_asst.strip()):
+                hist_ctx_for_retrieval = f" {prev_user} {last_asst[:160]}"
+                if not scratchpad:
+                    scratchpad.append(f'[PRIOR_TURN]: User previously asked: "{prev_user[:160]}" -> Assistant asked: "{last_asst[:160]}" -> User answered: "{effective_goal}"')
+
         # Retrieve compact Top-K relevant tools across enabled Diadems (cached <2ms)
-        retrieval_query = effective_goal + (f" {user_answer}" if user_answer else "")
+        retrieval_query = effective_goal + (f" {user_answer}" if user_answer else "") + hist_ctx_for_retrieval
         tool_specs = await self.registry.retrieve_relevant_tool_specs(
             query=retrieval_query,
             embedder=self.memory.embedder,
@@ -647,12 +699,13 @@ class TiaraAgentLoop:
             "2. DYNAMIC `ask_user`: ONLY call `ask_user` AFTER running read tools if critical info is still missing or ambiguous "
             "(e.g. `search_contacts` returned multiple fuzzy candidates with no exact match, or channel was NOT specified at all, or message text/email address is missing). "
             "Provide 2-5 concrete options (`(Recommended) ...` first). NEVER guess or fabricate a contact, email, or schedule.\n"
-            "3. CHAINING: You can run up to 5 steps in sequence. After each tool runs, inspect its `[OBSERVATION]` and decide the next tool, `ask_user`, or final `respond`.\n"
+            "3. PARALLEL + SEQUENTIAL CHAINING: You can run up to 6 steps. For independent read tools (e.g. checking calendar + emails + tasks together), run them IN PARALLEL in ONE step using `action: \"tools\"`. For dependent steps, inspect `[OBSERVATION]` then call the next tool.\n"
             "4. SAFETY: WhatsApp group chats (`@g.us`) are strictly blocked. External sends & calendar writes automatically queue Approval Cards — once an observation says `QUEUED_FOR_APPROVAL`, do NOT call that write tool again; summarize clearly for Tobi in `respond`.\n"
             "5. GROUNDING: ALWAYS address Tobi in second person ('you', 'your tasks', 'your emails' — NEVER say 'my tasks' or 'the user'). Reply strictly in English. Output ONLY ONE valid JSON object matching:\n"
-            '   - Call a tool: {"action": "tool", "tool": "<diadem>.<tool>", "args": {...}, "thought": "<short reason>"}\n'
-            '   - Ask Tobi:    {"action": "ask_user", "question": "<question>", "options": ["(Recommended) ...", "..."], "focus_dimension": "<2-4 words>", "context_note": "<optional>"}\n'
-            '   - Finish:      {"action": "respond", "reply": "<concise grounded final answer>"}\n'
+            '   - Call 1 tool:        {"action": "tool", "tool": "<diadem>.<tool>", "args": {...}, "thought": "<short reason>"}\n'
+            '   - Call tools parallel:{"action": "tools", "calls": [{"tool": "<d>.<t>", "args": {...}}, ...], "thought": "<short reason>"}\n'
+            '   - Ask Tobi:           {"action": "ask_user", "question": "<question>", "options": ["(Recommended) ...", "..."], "focus_dimension": "<2-4 words>", "context_note": "<optional>"}\n'
+            '   - Finish:             {"action": "respond", "reply": "<concise grounded final answer>"}\n'
             f"\nAVAILABLE TOOLS:\n{tool_catalog}\n"
             + (f"\n{static_dossier}\n" if static_dossier else "")
         )
@@ -750,6 +803,49 @@ class TiaraAgentLoop:
                     continue
                 if candidate_reply.lstrip().startswith('{"action"'):
                     candidate_reply = ""
+                # Auto-promote unanswered-question `respond` into an active `FollowUpSession` so 1-word replies (e.g. "pamify")
+                # ALWAYS resume this exact ReAct scratchpad with all tools instead of dropping into tool-less chat!
+                if (
+                    candidate_reply
+                    and not collected_approval_cards
+                    and ask_rounds_used < MAX_AGENT_ASK_ROUNDS
+                    and _ASSISTANT_ASKING_RE.search(candidate_reply.strip())
+                    and not re.search(r"(?i)(?:let me know if|anything else|need further assistance|need help with)", candidate_reply.strip()[-90:])
+                ):
+                    await self._park_open_sessions(db)
+                    sess = FollowUpSession(
+                        goal=effective_goal,
+                        qa_pairs_json=[
+                            {
+                                "agent_state": {
+                                    "scratchpad": scratchpad,
+                                    "scoped_diadem": scoped_diadem,
+                                    "ask_rounds_used": ask_rounds_used + 1,
+                                    "ui_cards": collected_ui_cards,
+                                    "approval_cards": collected_approval_cards,
+                                    "called_tools": sorted(called_tools),
+                                }
+                            }
+                        ],
+                        asked_questions_json=[*prior_asked_questions, candidate_reply[:240]],
+                        deliverable_kind="agent_loop",
+                        status="awaiting_answer",
+                    )
+                    db.add(sess)
+                    await db.commit()
+                    await db.refresh(sess)
+                    paused_followup_card = {
+                        "session_id": sess.id,
+                        "question": candidate_reply,
+                        "options": [],
+                        "context_note": "",
+                        "focus_dimension": "Clarification",
+                        "gaps_remaining": 1,
+                        "ready_for_plan": False,
+                        "round": ask_rounds_used + 1,
+                        "proactive": True,
+                    }
+                    yield {"type": "followup_card", "followup": paused_followup_card}
                 final_reply = candidate_reply
                 break
 
@@ -821,106 +917,121 @@ class TiaraAgentLoop:
                 yield {"type": "followup_card", "followup": paused_followup_card}
                 break
 
-            # --- ACTION: TOOL ---
-            full_tool = str(decision.get("tool") or "").strip()
-            tool_args = decision.get("args") if isinstance(decision.get("args"), dict) else {}
-            if "." not in full_tool:
-                scratchpad.append(
-                    f"Step {step_num} [OBSERVATION]: Invalid tool `{full_tool}`. Choose an exact `<diadem>.<tool>` from AVAILABLE TOOLS or `respond`."
-                )
-                continue
-
-            d_name, t_name = full_tool.split(".", 1)
-            if d_name not in self.registry.diadems:
-                scratchpad.append(
-                    f"Step {step_num} [OBSERVATION]: Unknown Diadem `{d_name}`. Choose from AVAILABLE TOOLS or `respond`."
-                )
-                continue
-
-            # Validate exact tool name against registered Diadem tools (blocks invented/malformed tool names like `check_watches_now()`)
-            try:
-                valid_tool_names = {t.name for t in await self.registry.diadems[d_name].get_tools()}
-            except Exception:
-                valid_tool_names = set()
-            if valid_tool_names and t_name not in valid_tool_names:
-                scratchpad.append(
-                    f"Step {step_num} [OBSERVATION]: Unknown tool `{d_name}.{t_name}`. Valid tools for `{d_name}`: {sorted(valid_tool_names)}."
-                )
-                continue
-
-            sig = f"{full_tool}:{json.dumps(tool_args, sort_keys=True, ensure_ascii=False)}"
-            if sig in called_signatures:
-                scratchpad.append(
-                    f"Step {step_num} [OBSERVATION]: Duplicate call to `{full_tool}` blocked — you already have its result above. Take a different next step or `respond`."
-                )
-                continue
-            called_signatures.add(sig)
-
-            yield {"type": "tool_start", "diadem": d_name, "tool": t_name}
-
-            # Apply hard Read-Before-Write & Safety Guards before executing
-            intercept, guarded_args, disambig = await self._apply_read_before_write_guards(
-                db=db,
-                ctx=ctx,
-                full_tool=full_tool,
-                args=tool_args,
-                called_tools=called_tools,
+            # --- ACTION: TOOL or PARALLEL TOOLS ---
+            raw_batch = (
+                decision.get("calls") or []
+                if act == "tools"
+                else [{"tool": str(decision.get("tool") or "").strip(), "args": decision.get("args") if isinstance(decision.get("args"), dict) else {}}]
             )
-            if disambig is not None:
-                pending_disambiguation = disambig
+            validated_batch: list[tuple[str, str, str, dict[str, Any]]] = []
+            for item in raw_batch[:4]:
+                ft = str(item.get("tool") or "").strip()
+                ta = item.get("args") if isinstance(item.get("args"), dict) else {}
+                if "." not in ft:
+                    scratchpad.append(
+                        f"Step {step_num} [OBSERVATION]: Invalid tool `{ft}`. Choose an exact `<diadem>.<tool>` from AVAILABLE TOOLS or `respond`."
+                    )
+                    continue
+                dn, tn = ft.split(".", 1)
+                if dn not in self.registry.diadems:
+                    scratchpad.append(
+                        f"Step {step_num} [OBSERVATION]: Unknown Diadem `{dn}`. Choose from AVAILABLE TOOLS or `respond`."
+                    )
+                    continue
+                try:
+                    valid_tool_names = {t.name for t in await self.registry.diadems[dn].get_tools()}
+                except Exception:
+                    valid_tool_names = set()
+                if valid_tool_names and tn not in valid_tool_names:
+                    scratchpad.append(
+                        f"Step {step_num} [OBSERVATION]: Unknown tool `{dn}.{tn}`. Valid tools for `{dn}`: {sorted(valid_tool_names)}."
+                    )
+                    continue
+                sig = f"{ft}:{json.dumps(ta, sort_keys=True, ensure_ascii=False)}"
+                if sig in called_signatures:
+                    scratchpad.append(
+                        f"Step {step_num} [OBSERVATION]: Duplicate call to `{ft}` blocked — you already have its result above. Take a different next step or `respond`."
+                    )
+                    continue
+                called_signatures.add(sig)
+                validated_batch.append((ft, dn, tn, ta))
 
-            if intercept is not None:
-                outcome = intercept
-            else:
-                called_tools.add(full_tool)
-                outcome = await self.registry.execute_with_policy(
-                    full_tool_name=full_tool,
-                    args=guarded_args,
+            if not validated_batch:
+                continue
+
+            for _, dn, tn, _ in validated_batch:
+                yield {"type": "tool_start", "diadem": dn, "tool": tn}
+
+            async def _exec_one(ft: str, dn: str, tn: str, ta: dict[str, Any]) -> tuple[str, str, str, dict[str, Any], dict[str, Any], dict[str, Any] | None]:
+                intercept, guarded_args, disambig = await self._apply_read_before_write_guards(
+                    db=db,
                     ctx=ctx,
-                    draft_text=self._format_approval_draft(t_name, guarded_args),
-                    context_messages=[{"role": "user", "content": effective_goal}],
-                    is_owner_initiated=True,
+                    full_tool=ft,
+                    args=ta,
+                    called_tools=called_tools,
                 )
+                if intercept is not None:
+                    out = intercept
+                else:
+                    called_tools.add(ft)
+                    out = await self.registry.execute_with_policy(
+                        full_tool_name=ft,
+                        args=guarded_args,
+                        ctx=ctx,
+                        draft_text=self._format_approval_draft(tn, guarded_args),
+                        context_messages=[{"role": "user", "content": effective_goal}],
+                        is_owner_initiated=True,
+                    )
+                return ft, dn, tn, guarded_args, out, disambig
 
-            obs = _compact_observation(full_tool, outcome)
-            scratchpad.append(f"Step {step_num} `{full_tool}`({json.dumps(guarded_args, ensure_ascii=False)[:140]}) -> [OBSERVATION] {obs}")
+            # Run parallel read batches concurrently via asyncio.gather; run single/write calls sequentially for DB safety
+            all_reads = len(validated_batch) > 1 and all(_is_read_tool(tn) for _, _, tn, _ in validated_batch)
+            if all_reads:
+                batch_results = await asyncio.gather(*(_exec_one(ft, dn, tn, ta) for ft, dn, tn, ta in validated_batch))
+            else:
+                batch_results = [await _exec_one(ft, dn, tn, ta) for ft, dn, tn, ta in validated_batch]
 
-            if outcome.get("status") == "queued_for_approval":
-                card = {
-                    "id": outcome.get("approval_id", ""),
-                    "short_code": outcome.get("short_code", ""),
-                    "diadem_name": d_name,
-                    "tool_name": t_name,
-                    "draft_text": self._format_approval_draft(t_name, guarded_args),
-                    "risk_tier": outcome.get("tier", "draft_approve"),
-                    "reason": outcome.get("reason", "Requires your approval."),
-                    "status": "pending",
-                }
-                collected_approval_cards.append(card)
-                yield {"type": "approval_card", "approval": card}
-            elif outcome.get("status") == "executed":
-                res_obj = outcome.get("result") if isinstance(outcome.get("result"), dict) else {}
-                if res_obj.get("ok") is not False:
-                    entity = res_obj.get("data") if isinstance(res_obj.get("data"), dict) else {}
-                    title = _UI_WORKSPACES.get(d_name) or d_name.replace("_", " ").title()
-                    ui_card = {
-                        "diadem": d_name,
-                        "tool": t_name,
-                        "title": title,
-                        "workspace_id": d_name if d_name in _UI_WORKSPACES else None,
-                        "entity": entity,
+            for full_tool, d_name, t_name, guarded_args, outcome, disambig in batch_results:
+                if disambig is not None:
+                    pending_disambiguation = disambig
+                obs = _compact_observation(full_tool, outcome)
+                scratchpad.append(f"Step {step_num} `{full_tool}`({json.dumps(guarded_args, ensure_ascii=False)[:140]}) -> [OBSERVATION] {obs}")
+
+                if outcome.get("status") == "queued_for_approval":
+                    card = {
+                        "id": outcome.get("approval_id", ""),
+                        "short_code": outcome.get("short_code", ""),
+                        "diadem_name": d_name,
+                        "tool_name": t_name,
+                        "draft_text": self._format_approval_draft(t_name, guarded_args),
+                        "risk_tier": outcome.get("tier", "draft_approve"),
+                        "reason": outcome.get("reason", "Requires your approval."),
+                        "status": "pending",
                     }
-                    # Only surface rich UI cards for user-facing workspaces/digests (avoid cluttering with internal contact searches)
-                    if d_name in _UI_WORKSPACES or entity.get("digest_kind") or t_name in ("list_events", "list_unread", "web_search", "create_watch"):
-                        collected_ui_cards.append(ui_card)
-                        yield {"type": "tool_result", "ui_card": ui_card}
-                    if d_name in _UI_WORKSPACES:
-                        last_diadem_action = {
+                    collected_approval_cards.append(card)
+                    yield {"type": "approval_card", "approval": card}
+                elif outcome.get("status") == "executed":
+                    res_obj = outcome.get("result") if isinstance(outcome.get("result"), dict) else {}
+                    if res_obj.get("ok") is not False:
+                        entity = res_obj.get("data") if isinstance(res_obj.get("data"), dict) else {}
+                        title = _UI_WORKSPACES.get(d_name) or d_name.replace("_", " ").title()
+                        ui_card = {
                             "diadem": d_name,
+                            "tool": t_name,
                             "title": title,
-                            "summary": str(res_obj.get("summary") or f"Ran {t_name}")[:120],
-                            "workspace_id": d_name,
+                            "workspace_id": d_name if d_name in _UI_WORKSPACES else None,
+                            "entity": entity,
                         }
+                        if d_name in _UI_WORKSPACES or entity.get("digest_kind") or t_name in ("list_events", "list_unread", "web_search", "create_watch"):
+                            collected_ui_cards.append(ui_card)
+                            yield {"type": "tool_result", "ui_card": ui_card}
+                        if d_name in _UI_WORKSPACES:
+                            last_diadem_action = {
+                                "diadem": d_name,
+                                "title": title,
+                                "summary": str(res_obj.get("summary") or f"Ran {t_name}")[:120],
+                                "workspace_id": d_name,
+                            }
 
         # Fallback if loop exhausted max_steps without explicit `respond` or `ask_user`
         if not final_reply and paused_followup_card is None:

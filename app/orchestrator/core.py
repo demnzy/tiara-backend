@@ -875,6 +875,7 @@ class TiaraOrchestrator:
                 scoped_diadem=explicit_slash,
                 surface_context=surface_context,
                 is_quoted_or_draft=is_quoted_or_draft,
+                history=history,
             )
         ):
             agent_res = await self.agent_loop.run(
@@ -1764,6 +1765,7 @@ class TiaraOrchestrator:
                 scoped_diadem=scoped_diadem,
                 surface_context=surface_context,
                 is_quoted_or_draft=is_quoted_or_draft,
+                history=history,
             )
         ):
             async for ev in self.agent_loop.run_stream(

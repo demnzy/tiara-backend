@@ -562,8 +562,9 @@ class WAHAWhatsAppDiadem(BaseDiadem):
         if tool_name == "search_contacts":
             q = str(args.get("query") or args.get("name") or "").strip()
             top_k = max(1, min(10, int(args.get("top_k") or 5)))
-            if not q:
-                return ToolResult(ok=False, error="Provide a `query` (name, nickname, or phone number) to search.")
+            # If user/model tapped "Search contacts" with no query yet, list top 10 recent DM contacts instead of scolding!
+            if not q or q.lower() in ("all", "contacts", "list", "search contacts"):
+                return await self.execute_tool("list_contacts", {"limit": 10}, ctx)
             exact, candidates = await self.search_dm_contacts_ranked(q, ctx, top_k=top_k)
             if exact is not None and exact.get("is_group") == "true":
                 return ToolResult(
