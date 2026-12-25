@@ -341,7 +341,7 @@ class WAHAWhatsAppDiadem(BaseDiadem):
             ToolSpec(
                 diadem_name=self.name,
                 name="send_owner_message",
-                description="Send a proactive WhatsApp message, reminder, or approval alert from Tiara's number to Tobi.",
+                description="Send a self-reminder/alert ONLY to Tobi's own phone — NEVER use this to message another contact (use send_personal_reply).",
                 input_schema={"type": "object", "properties": {"chat_id": {"type": "string"}, "text": {"type": "string"}}, "required": ["text"]},
                 default_tier=self.get_tool_default_tier("send_owner_message"),
             ),
@@ -574,11 +574,13 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                 )
             lines: list[str] = []
             if exact is not None:
-                lines.append(f"Exact DM match: {exact['name']} ({exact['chat_id']}, score={exact['score']})")
+                eid = "DM" if str(exact["chat_id"]).endswith("@lid") else str(exact["chat_id"])
+                lines.append(f"Exact DM match: {exact['name']} ({eid}, score={exact['score']})")
             elif candidates:
                 lines.append(f"No exact match for '{q}'. Top {len(candidates)} fuzzy DM candidates:")
                 for c in candidates:
-                    lines.append(f"- {c['name']} ({c['chat_id']}, score={c['score']})")
+                    cid_disp = "DM" if str(c["chat_id"]).endswith("@lid") else str(c["chat_id"])
+                    lines.append(f"- {c['name']} ({cid_disp}, score={c['score']})")
             else:
                 lines.append(f"No synced WhatsApp DM contacts matched '{q}'.")
             return ToolResult(
@@ -923,6 +925,11 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                         None,
                     )
                     if matched is None:
+                        exact, cands = await self.search_dm_contacts_ranked(target, ctx, top_k=1)
+                        pick = exact or (cands[0] if cands and float(cands[0].get("score") or 0) >= 0.55 else None)
+                        if pick is not None:
+                            matched = {"id": pick["chat_id"], "name": pick["name"]}
+                    if matched is None:
                         return ToolResult(ok=True, data={"messages": []}, summary=f"No WhatsApp chat found matching **{target}**.")
                     chat_id = str(matched.get("id") or "")
                     chat_name = str(matched.get("name") or chat_id)
@@ -959,6 +966,7 @@ class WAHAWhatsAppDiadem(BaseDiadem):
             limit = max(3, min(30, int(args.get("limit", 15))))
             if not query:
                 return ToolResult(ok=False, error="`query` is required.")
+            name_map = await self._build_jid_name_map(ctx)
             rows = (
                 await ctx.db.execute(
                     select(MessageLog)
@@ -967,18 +975,23 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                     .limit(200)
                 )
             ).scalars().all()
-            hits = [
-                m
-                for m in rows
-                if (query in (m.content or "").lower() or query in (m.sender or "").lower())
-                and not (m.sender or "").endswith(("@broadcast", "@newsletter"))
-            ][:limit]
+            hits: list[tuple[str, str, MessageLog]] = []
+            for m in rows:
+                s = str(m.sender or "")
+                if s == "status@broadcast" or s.endswith(("@broadcast", "@newsletter")):
+                    continue
+                display = self._resolve_sender_display(s, name_map)
+                if query in (m.content or "").lower() or query in s.lower() or query in display.lower():
+                    kind = "Group" if s.endswith("@g.us") else "DM"
+                    hits.append((display, kind, m))
+                    if len(hits) >= limit:
+                        break
             if not hits:
                 return ToolResult(ok=True, data={"matches": []}, summary=f"No logged WhatsApp messages matched **{query}**.")
-            lines = [f'- **{m.sender}**: "{" ".join((m.content or "").split())[:180]}"' for m in hits]
+            lines = [f'- **[{kind}] {disp}**: "{" ".join((m.content or "").split())[:180]}"' for disp, kind, m in hits]
             return ToolResult(
                 ok=True,
-                data={"matches": [{"sender": m.sender, "content": m.content} for m in hits]},
+                data={"matches": [{"sender": disp, "kind": kind, "content": m.content} for disp, kind, m in hits]},
                 summary=f"### WhatsApp Messages matching `{query}` ({len(hits)})\n" + "\n".join(lines),
             )
 

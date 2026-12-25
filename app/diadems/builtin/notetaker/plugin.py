@@ -70,6 +70,7 @@ class NotetakerDiadem(BaseDiadem):
                     "type": "object",
                     "properties": {
                         "url": {"type": "string"},
+                        "title": {"type": "string", "description": "Optional custom Vault note title"},
                         "tags": {"type": "array", "items": {"type": "string"}},
                     },
                     "required": ["url"],
@@ -191,8 +192,10 @@ class NotetakerDiadem(BaseDiadem):
             if not cleaned:
                 return ToolResult(ok=False, error=f"Could not extract readable text from {url}.")
 
-            title = f"Web Clip: {url[:60]}"
+            custom_title = str(args.get("title") or "").strip()
+            title = custom_title or f"Web Clip: {url[:60]}"
             body = f"Source: {url}\n\n{cleaned[:1600]}"
+            bullets_preview = ""
             try:
                 synth = await ctx.llm.chat(
                     messages=[
@@ -200,7 +203,7 @@ class NotetakerDiadem(BaseDiadem):
                             "role": "system",
                             "content": (
                                 "Summarize this webpage into a crisp, structured English Markdown note with a short title on the first line "
-                                "(starting with `# `) followed by key takeaways in bullet points. Report ONLY facts in the text."
+                                "(starting with `# `) followed by 3-5 key takeaway bullet points. Report ONLY facts in the text."
                             ),
                         },
                         {"role": "user", "content": f"URL: {url}\n\n{cleaned[:3500]}"},
@@ -211,19 +214,26 @@ class NotetakerDiadem(BaseDiadem):
                 )
                 lines = [ln.strip() for ln in synth.strip().splitlines() if ln.strip()]
                 if lines and lines[0].startswith("#"):
-                    title = lines[0].lstrip("# ").strip()[:180]
-                    body = f"Source: [{url}]({url})\n\n" + "\n".join(lines[1:]).strip()
+                    if not custom_title:
+                        title = lines[0].lstrip("# ").strip()[:180]
+                    takeaways = "\n".join(lines[1:]).strip()
+                    body = f"Source: [{url}]({url})\n\n" + takeaways
+                    bullets_preview = "\n".join(lines[1:4])
                 else:
                     body = f"Source: [{url}]({url})\n\n{synth.strip()}"
+                    bullets_preview = "\n".join(lines[:3])
             except Exception:
                 pass
 
             tags = [str(t).strip().lower() for t in (args.get("tags") or ["web_clip"]) if str(t).strip()]
-            return await self.execute_tool(
+            res = await self.execute_tool(
                 "save_note",
                 {"title": title, "markdown_body": body, "tags": tags, "source_type": "url", "source_url": url},
                 ctx,
             )
+            if res.ok and bullets_preview:
+                res.summary = f"Saved note **{title}** to your Vault.\n\n{bullets_preview}"
+            return res
 
         if tool_name == "search_notes":
             query = str(args.get("query", "")).strip()

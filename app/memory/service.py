@@ -170,6 +170,47 @@ class MemoryService:
         await db.refresh(fact)
         return fact
 
+    async def forget_fact(self, db: AsyncSession, query_or_key: str) -> Fact | None:
+        """Delete a stored Fact by topic_key, slug, or best semantic/keyword match (and purge HippoGraph edges)."""
+        raw = (query_or_key or "").strip()
+        if not raw:
+            return None
+        rows = (await db.execute(select(Fact).order_by(Fact.updated_at.desc()))).scalars().all()
+        if not rows:
+            return None
+
+        low = raw.lower()
+        slug = re.sub(r"[^a-z0-9]+", "_", re.sub(r"(?i)^(?:my|the|about)\s+", "", low)).strip("_")
+        matched = next(
+            (
+                f
+                for f in rows
+                if f.topic_key.lower() == low
+                or (slug and (f.topic_key.lower() == f"personal.{slug}" or f.topic_key.lower().endswith(f".{slug}")))
+            ),
+            None,
+        )
+        if matched is None:
+            q_emb = self.embedder.embed(raw)
+            q_toks = [t for t in re.findall(r"[a-z0-9]{3,}", low) if t not in _STOPWORDS]
+            best_score = 0.0
+            for f in rows:
+                doc = f"{f.topic_key} {f.content}".lower()
+                sim = cosine_similarity(q_emb, getattr(f, "embedding", None))
+                kw_hits = sum(1 for t in q_toks if t in doc)
+                kw_ratio = (kw_hits / len(q_toks)) if q_toks else 0.0
+                score = sim + 0.35 * kw_ratio
+                if score > best_score and (kw_hits >= 1 or sim >= 0.55):
+                    best_score = score
+                    matched = f
+
+        if matched is None:
+            return None
+        await self.hippo.remove_source(db, f"fact:{matched.topic_key}")
+        await db.delete(matched)
+        await db.commit()
+        return matched
+
     async def seed_from_files(
         self,
         db: AsyncSession,

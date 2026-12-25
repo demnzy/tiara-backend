@@ -35,8 +35,15 @@ MAX_REACT_STEPS = 6
 MAX_AGENT_ASK_ROUNDS = 5
 
 _ASSISTANT_ASKING_RE = re.compile(
-    r"(?i)(?:\?\s*$|please\s+(?:specify|provide|share|tell\s+me|let\s+me\s+know)|"
-    r"who\s+would\s+you\s+like|which\s+(?:contact|platform|one|task|note)|what\s+would\s+you\s+like\s+me\s+to)"
+    r"(?i)(?:\?\s*$|please\s+(?:specify|provide|share|tell\s+me|let\s+me\s+know|select|pick|confirm)|"
+    r"who\s+would\s+you\s+like|who\s+do\s+you\s+want|which\s+(?:contact|platform|one|task|note|email)|"
+    r"what\s+would\s+you\s+like\s+me\s+to|did\s+you\s+mean)"
+)
+
+_ANAPHORA_CONT_RE = re.compile(
+    r"(?i)\b(it|that|this|them|they|those|these|him|her|his|their|"
+    r"the\s+(?:first|second|third|fourth|fifth|last|latest|most\s+recent|other|same|above)\s*(?:one|email|message|task|note|event)?|"
+    r"(?:first|second|third|last)\s+one|make\s+it|add\s+.+\s+to\s+it|what\s+about)\b"
 )
 
 _READ_PREFIXES = (
@@ -59,15 +66,16 @@ _UI_WORKSPACES: dict[str, str] = {
 
 _ACTIONABLE_AGENT_RE = re.compile(
     r"(?i)\b("
-    r"remind\s+me|add\s+(?:a\s+)?task|create\s+(?:a\s+)?task|new\s+task|my\s+tasks|list\s+tasks|complete\s+task|mark\s+.+\s+done|delete\s+task|move\s+\S+\s+to|reschedule\s+|"
-    r"save\s+.+\s+note|take\s+a\s+note|make\s+a\s+note|create\s+a\s+note|search\s+(?:my\s+)?notes|find\s+(?:my\s+)?notes|my\s+vault|append\s+to|add\s+(?:one\s+more\s+)?bullet|"
+    r"remind\s+me|add\s+(?:a\s+)?task|create\s+(?:a\s+)?task|new\s+task|my\s+tasks|list\s+tasks|chek\s+(?:my\s+)?tasks?|complete\s+task|mark\s+.+\s+done|delete\s+task|move\s+\S+\s+to|reschedule\s+|"
+    r"save\s+.+\s+note|take\s+a\s+note|make\s+a\s+note|create\s+a\s+note|search\s+(?:my\s+)?notes|find\s+(?:my\s+)?notes|my\s+vault|append\s+to|add\s+(?:one\s+more\s+)?bullet|show\s+(?:me\s+)?(?:the\s+full\s+)?.+\s+note|"
     r"unread\s+emails?|check\s+(?:my\s+)?(?:email|emails|inbox)|search\s+(?:my\s+)?emails?|send\s+(?:an?\s+)?email|email\s+\S+|reply\s+to\s+email|"
     r"on\s+my\s+calendar|google\s+calendar|check\s+(?:my\s+)?schedule|am\s+i\s+free|schedule\s+(?:a|an|my)\s+|create\s+(?:a|an)\s+(?:event|meeting)|book\s+(?:a|an)\s+|"
-    r"wh?a+t?s?a+p+p?|whstapp|whatsap|whatsapp\s+contacts?|my\s+contacts|message\s+\S+|text\s+\S+|dm\s+\S+|send\s+(?:a\s+)?message|draft\s+(?:a\s+)?(?:quick\s+)?reply\s+to\s+the\s+most\s+recent|"
+    r"wh?a+t?s?a+p+p?|whstapp|whatsap|whatsapp\s+contacts?|my\s+contacts|message\s+\S+|text\s+\S+|dm\s+\S+|send\s+(?:a\s+)?message|recent\s+(?:whatsapp|messages)|most\s+recent\s+(?:whatsapp|messages)|draft\s+(?:a\s+)?(?:quick\s+)?reply\s+to\s+the\s+most\s+recent|"
     r"search\s+(?:the\s+)?(?:web|online|google)|look\s+up\s+online|web\s+search|research\s+|latest\s+news|exchange\s+rate|weather\s+in|"
     r"watch\s+https?://|monitor\s+https?://|signal\s+sniper|my\s+watches|"
-    r"calculate|compute|how\s+many\s+days\s+until|what\s+time\s+is\s+it|new\s+cgpa|daily\s+budget"
-    r")\b"
+    r"calculate|compute|how\s+many\s+days\s+(?:until|till|left)|what\s+time\s+is\s+it|what'?s\s+the\s+time|wetin\s+be\s+time|what'?s\s+the\s+date|new\s+cgpa|daily\s+budget|"
+    r"brief\s+me\s+on\s+my\s+day|prioritized\s+plan|what\s+matters\s+most"
+    r")\b|\d+(?:\.\d+)?\s*[\*/+\-]\s*\d+(?:\.\d+)?"
 )
 
 _CLAIMED_ACTION_RE = re.compile(
@@ -284,13 +292,27 @@ def _compact_observation(tool_name: str, outcome: dict[str, Any]) -> str:
         cands = data.get("candidates") or []
         if data.get("exact_match"):
             em = data["exact_match"]
-            extra = f" | exact={em.get('name')} ({em.get('chat_id')})"
+            cid = str(em.get("chat_id") or "")
+            disp_id = "DM" if cid.endswith("@lid") else cid.split("@", 1)[0]
+            extra = f" | exact={em.get('name')} ({disp_id})"
         elif cands:
-            top_s = "; ".join(f"{c.get('name')} ({c.get('chat_id')})" for c in cands[:5])
+            top_s = "; ".join(
+                f"{c.get('name')} ({'DM' if str(c.get('chat_id') or '').endswith('@lid') else str(c.get('chat_id') or '').split('@', 1)[0]})"
+                for c in cands[:5]
+            )
             extra = f" | candidates=[{top_s}]"
     elif tool_name == "waha_whatsapp.list_contacts" and data.get("contacts"):
-        c_s = "; ".join(f"{c.get('name')} ({str(c.get('chat_id', '')).split('@', 1)[0]})" for c in data["contacts"][:20])
+        c_s = "; ".join(
+            f"{c.get('name')}" if str(c.get("chat_id", "")).endswith("@lid") else f"{c.get('name')} ({str(c.get('chat_id', '')).split('@', 1)[0]})"
+            for c in data["contacts"][:20]
+        )
         extra = f" | total={data.get('total', len(data['contacts']))} contacts=[{c_s}]"
+    elif tool_name == "waha_whatsapp.get_recent_messages" and data.get("messages"):
+        m_s = "; ".join(
+            f"[{m.get('kind')}] {m.get('sender')}: \"{str(m.get('body') or '')[:95]}\""
+            for m in data["messages"][:6]
+        )
+        extra = f" | recent=[{m_s}]"
     elif tool_name == "google_calendar.list_events" and data.get("events"):
         ev_s = "; ".join(
             f"{e.get('summary')} @ {e.get('start_display') or e.get('start')}"
@@ -299,10 +321,12 @@ def _compact_observation(tool_name: str, outcome: dict[str, Any]) -> str:
         extra = f" | events=[{ev_s}]"
     elif tool_name == "email.list_unread" and data.get("emails"):
         em_s = "; ".join(
-            f"#{e.get('id')} from {e.get('from')}: {e.get('subject')}"
+            f"#{e.get('id')} from {e.get('from')}: {e.get('subject')} ({str(e.get('snippet') or '')[:70]})"
             for e in data["emails"][:5]
         )
         extra = f" | unread=[{em_s}]"
+    elif tool_name == "email.read_email" and data.get("id"):
+        extra = f" | #{data.get('id')} from={data.get('from')} subject={data.get('subject')} body={str(data.get('body') or '')[:320]}"
     elif tool_name == "tasks_calendar.list_tasks" and data.get("tasks"):
         t_s = "; ".join(
             f"[id={t.get('id', '')}] {t.get('title')} ({t.get('priority')}, due={t.get('due_at') or 'none'})"
@@ -311,11 +335,11 @@ def _compact_observation(tool_name: str, outcome: dict[str, Any]) -> str:
         extra = f" | tasks=[{t_s}]"
     elif tool_name == "tasks_calendar.create_task" and data.get("id"):
         extra = f" | task_id={data['id']} title={data.get('title', '')}"
-    elif tool_name == "notetaker.save_note" and data.get("id"):
-        extra = f" | note_id={data['id']} title={data.get('title', '')}"
+    elif tool_name in ("notetaker.save_note", "notetaker.append_to_note", "notetaker.update_note") and data.get("id"):
+        extra = f" | note_id={data['id']} title={data.get('title', '')} body={str(data.get('markdown_body') or '')[:180]}"
     elif tool_name == "notetaker.search_notes" and data.get("notes"):
         n_s = "; ".join(
-            f"[id={n.get('id', '')}] {n.get('title')}: {str(n.get('markdown_body') or '')[:140]}"
+            f"[id={n.get('id', '')}] {n.get('title')}: {str(n.get('markdown_body') or '')[:180]}"
             for n in data["notes"][:4]
         )
         extra = f" | notes=[{n_s}]"
@@ -327,7 +351,9 @@ def _compact_observation(tool_name: str, outcome: dict[str, Any]) -> str:
         extra = f" | results=[{r_s}]"
 
     combined = (summary + extra).strip() or json.dumps(data, ensure_ascii=False)[:420]
-    return combined[:580]
+    combined = re.sub(r"\b\d+@lid\b", "DM", combined)
+    cap = 860 if _is_read_tool(tool_name.split(".", 1)[-1]) else 580
+    return combined[:cap]
 
 
 def should_use_agent_loop(
@@ -354,14 +380,22 @@ def should_use_agent_loop(
         return True
     if _ACTIONABLE_AGENT_RE.search(cleaned):
         return True
-    # Multi-turn short-reply continuation: if the previous assistant turn asked for missing info
-    # (e.g. "Who would you like to send the message to?" -> user replies "pamify"), stay inside Agent Loop v2!
-    if history and len(cleaned.split()) <= 14:
+    # Multi-turn short-reply & pronoun/anaphora continuation:
+    # Keep short replies ("pamify", "1", "happy christmas") AND pronoun/ordinal follow-ups
+    # ("tell me more about the second one", "is it urgent?", "add one more bullet to it", "make it shorter")
+    # inside Agent Loop v2 whenever prior conversation involved tools or actionable domains!
+    if history and len(cleaned.split()) <= 16:
         last_asst = next((m.get("content", "") for m in reversed(history) if m.get("role") == "assistant"), "")
         prev_user = next((m.get("content", "") for m in reversed(history) if m.get("role") == "user" and m.get("content", "").strip() != cleaned), "")
-        if last_asst and _ASSISTANT_ASKING_RE.search(last_asst.strip()):
-            if _ACTIONABLE_AGENT_RE.search(prev_user) or _ACTIONABLE_AGENT_RE.search(last_asst):
-                return True
+        prior_blob = f"{prev_user}\n{last_asst}"
+        has_prior_action_domain = bool(
+            _ACTIONABLE_AGENT_RE.search(prior_blob)
+            or re.search(r"(?i)\b(unread emails?|pending tasks?|vault|note|calendar|whatsapp|contacts?|watch(?:es)?|approval|queued|drafted)\b", last_asst)
+        )
+        if last_asst and _ASSISTANT_ASKING_RE.search(last_asst.strip()) and has_prior_action_domain:
+            return True
+        if has_prior_action_domain and (_ANAPHORA_CONT_RE.search(cleaned) or len(cleaned.split()) <= 5):
+            return True
     return False
 
 
@@ -409,12 +443,42 @@ class TiaraAgentLoop:
         full_tool: str,
         args: dict[str, Any],
         called_tools: set[str],
+        effective_goal: str = "",
+        scratchpad: list[str] | None = None,
+        history: list[dict[str, str]] | None = None,
     ) -> tuple[dict[str, Any] | None, dict[str, Any], dict[str, Any] | None]:
         """Enforce hard Python Read-Before-Write & Safety Guards before any mutating/external tool runs.
         Returns `(intercept_outcome_or_None, updated_args, forced_disambiguation_card_or_None)`."""
         args = dict(args)
+        context_blob = "\n".join(
+            [effective_goal]
+            + list(scratchpad or [])
+            + [m.get("content", "") for m in (history or [])[-4:]]
+        )
 
-        # 1. WhatsApp Send Guard: NEVER queue an unresolved contact name or `@g.us` group chat!
+        # 0. Guard `send_owner_message` so it is NEVER hijacked to message external contacts!
+        if full_tool == "waha_whatsapp.send_owner_message":
+            raw_cid = str(args.get("chat_id") or "").strip()
+            owner_num = "".join(ch for ch in (self.settings.owner_phone_e164 or "") if ch.isdigit())
+            looks_external_contact = (
+                (raw_cid and owner_num and owner_num not in raw_cid)
+                or "waha_whatsapp.search_contacts" in called_tools
+                or bool(re.search(r"(?i)\b(?:send\s+(?:a\s+)?message|message\s+\S+|text\s+\S+|dm\s+\S+)\b", effective_goal))
+            )
+            if looks_external_contact:
+                return (
+                    {
+                        "status": "blocked",
+                        "error": (
+                            "`waha_whatsapp.send_owner_message` ONLY messages Tobi's own phone. "
+                            "Use `waha_whatsapp.send_personal_reply` to message a contact (or `ask_user` if recipient/text is still missing)."
+                        ),
+                    },
+                    args,
+                    None,
+                )
+
+        # 1. WhatsApp Send Guard: NEVER queue an unresolved contact name, invented text, or `@g.us` group chat!
         if full_tool == "waha_whatsapp.send_personal_reply":
             raw_target = str(args.get("chat_id") or args.get("contact_name") or "").strip()
             msg_text = str(args.get("text") or "").strip()
@@ -446,8 +510,12 @@ class TiaraAgentLoop:
                     else:
                         opts: list[str] = []
                         for i, cand in enumerate(candidates[:5]):
-                            jid_short = str(cand["chat_id"]).split("@", 1)[0]
-                            label = f"{cand['name']} ({jid_short})" if cand["name"] != jid_short else jid_short
+                            cid_str = str(cand["chat_id"])
+                            jid_short = cid_str.split("@", 1)[0]
+                            if cid_str.endswith("@lid") and cand["name"] != jid_short:
+                                label = str(cand["name"])
+                            else:
+                                label = f"{cand['name']} ({jid_short})" if cand["name"] != jid_short else jid_short
                             if i == 0 and float(cand.get("score") or 0) >= 0.55:
                                 label = f"(Recommended) {label}"
                             opts.append(label)
@@ -456,7 +524,10 @@ class TiaraAgentLoop:
                             if opts
                             else f"I couldn't find **{raw_target}** in your synced WhatsApp contacts. Reply with their phone number (e.g. `23480...`) and I'll queue the message for your approval."
                         )
-                        cands_summary = "; ".join(f"{c['name']} ({c['chat_id']})" for c in candidates[:5])
+                        cands_summary = "; ".join(
+                            f"{c['name']} ({'DM' if str(c['chat_id']).endswith('@lid') else str(c['chat_id'])})"
+                            for c in candidates[:5]
+                        )
                         intercept = {
                             "status": "executed",
                             "result": {
@@ -476,14 +547,56 @@ class TiaraAgentLoop:
                             "context_note": f"Fuzzy search for '{raw_target}' returned {len(candidates)} candidate(s).",
                         }
                         return intercept, args, disambig
-            if not msg_text:
+            # Prevent 8B from inventing generic "Hi X, how are you?" when user hasn't provided message text yet!
+            prior_user_m = next(
+                (re.search(r'User previously asked:\s*"([^"]*)"', ln) for ln in (scratchpad or []) if "[PRIOR_TURN]" in ln),
+                None,
+            )
+            prior_user_txt = prior_user_m.group(1).strip() if prior_user_m else ""
+            orig_intent_txt = prior_user_txt or effective_goal.strip()
+            is_open_ended_send_goal = bool(
+                re.match(
+                    r"(?i)^(?:i\s+(?:want|need)\s+to\s+send\s+(?:a\s+)?message|send\s+(?:a\s+)?message|message\s+\S+)\.?$",
+                    orig_intent_txt,
+                )
+            )
+            user_answers = [
+                ln.split("]:", 1)[1].strip()
+                for ln in (scratchpad or [])
+                if ln.startswith("[USER_ANSWER") and "]:" in ln
+            ]
+            if prior_user_txt and effective_goal.strip():
+                user_answers.append(effective_goal.strip())
+            contact_lbl = str(args.get("contact_name") or "").lower()
+            searched_queries = [
+                m.group(1).lower()
+                for ln in (scratchpad or [])
+                for m in [re.search(r'search_contacts`\([^)]*"query"\s*:\s*"([^"]+)"', ln)]
+                if m
+            ]
+            only_recipient_or_channel_answers = (
+                all(
+                    a.lower() in ("whatsapp", "email", "1", "2", "3", "4", "5")
+                    or a.lower() in raw_target.lower()
+                    or (contact_lbl and a.lower() in contact_lbl)
+                    or any(a.lower() in sq for sq in searched_queries)
+                    for a in user_answers
+                )
+                if user_answers
+                else True
+            )
+            if not msg_text or (
+                is_open_ended_send_goal
+                and only_recipient_or_channel_answers
+                and not re.search(r"(?i)\b(say|saying|tell\s+.+\s+that|happy|congrat|meet|reply)\b", orig_intent_txt)
+            ):
                 who = args.get("contact_name") or args.get("chat_id")
                 return (
                     {
                         "status": "executed",
                         "result": {
                             "ok": False,
-                            "error": f"Message text is empty for {who}. Call `ask_user` to ask Tobi what he wants to say.",
+                            "error": f"Tobi hasn't told you what message to send to {who} yet. Call `ask_user` to ask what he wants to say (NEVER invent message text).",
                         },
                     },
                     args,
@@ -546,45 +659,56 @@ class TiaraAgentLoop:
             "tasks_calendar.add_subtask",
         ):
             raw_tid = str(args.get("task_id") or "").strip()
-            if raw_tid and not _UUID_RE.match(raw_tid):
+            if not _UUID_RE.match(raw_tid):
                 all_tasks = (await db.execute(select(Task).where(Task.status != "cancelled").order_by(Task.created_at.desc()).limit(30))).scalars().all()
-                q_toks = [t for t in re.findall(r"[a-z0-9]{2,}", raw_tid.lower()) if t not in {"task", "the", "my", "to", "for"}]
-                best_matches: list[tuple[int, Task]] = []
-                for t in all_tasks:
-                    tl = t.title.lower()
-                    score = sum(1 for tok in q_toks if tok in tl)
-                    if raw_tid.lower() in tl:
-                        score += 5
-                    if score > 0:
-                        best_matches.append((score, t))
-                best_matches.sort(key=lambda x: x[0], reverse=True)
-                if best_matches and (len(best_matches) == 1 or best_matches[0][0] > best_matches[1][0]):
-                    args["task_id"] = best_matches[0][1].id
-                else:
-                    real_list = "; ".join(f"{t.title} (id={t.id})" for t in all_tasks[:6]) or "none"
-                    return (
-                        {
-                            "status": "executed",
-                            "result": {
-                                "ok": False,
-                                "error": f"No task matched '{raw_tid}'. Real pending tasks: [{real_list}]. Pick a real `task_id` or call `ask_user` with real task titles (NEVER show fake IDs).",
+                is_pronoun = raw_tid.lower() in ("", "it", "that", "this", "the task", "that task", "first", "the first one", "latest")
+                if is_pronoun and all_tasks:
+                    # Prefer a task explicitly mentioned in recent scratchpad/history, else latest created task
+                    ctx_hit = next((t for t in all_tasks if t.title.lower() in context_blob.lower()), None)
+                    args["task_id"] = (ctx_hit or all_tasks[0]).id
+                elif raw_tid:
+                    q_toks = [t for t in re.findall(r"[a-z0-9]{2,}", raw_tid.lower()) if t not in {"task", "the", "my", "to", "for"}]
+                    best_matches: list[tuple[int, Task]] = []
+                    for t in all_tasks:
+                        tl = t.title.lower()
+                        score = sum(1 for tok in q_toks if tok in tl)
+                        if raw_tid.lower() in tl:
+                            score += 5
+                        if score > 0:
+                            best_matches.append((score, t))
+                    best_matches.sort(key=lambda x: x[0], reverse=True)
+                    if best_matches and (len(best_matches) == 1 or best_matches[0][0] > best_matches[1][0]):
+                        args["task_id"] = best_matches[0][1].id
+                    else:
+                        real_list = "; ".join(f"{t.title} (id={t.id})" for t in all_tasks[:6]) or "none"
+                        return (
+                            {
+                                "status": "executed",
+                                "result": {
+                                    "ok": False,
+                                    "error": f"No task matched '{raw_tid}'. Real pending tasks: [{real_list}]. Pick a real `task_id` or call `ask_user` with real task titles (NEVER show fake IDs).",
+                                },
                             },
-                        },
-                        args,
-                        None,
-                    )
+                            args,
+                            None,
+                        )
 
         if full_tool in ("notetaker.delete_note", "notetaker.update_note", "notetaker.append_to_note"):
             raw_nid = str(args.get("note_id") or "").strip()
-            if raw_nid and not _UUID_RE.match(raw_nid):
+            if not _UUID_RE.match(raw_nid):
                 all_notes = (await db.execute(select(Note).order_by(Note.created_at.desc()).limit(25))).scalars().all()
-                match_n = next(
-                    (n for n in all_notes if raw_nid.lower() in n.title.lower() or n.title.lower() in raw_nid.lower()),
-                    None,
+                is_pronoun = raw_nid.lower() in ("", "it", "that", "this", "that note", "the note", "latest", "this note")
+                match_n = (
+                    next((n for n in all_notes if n.title.lower() in context_blob.lower()), None) or (all_notes[0] if all_notes else None)
+                    if is_pronoun
+                    else next(
+                        (n for n in all_notes if raw_nid.lower() in n.title.lower() or n.title.lower() in raw_nid.lower()),
+                        None,
+                    )
                 )
                 if match_n is not None:
                     args["note_id"] = match_n.id
-                elif full_tool != "notetaker.append_to_note":
+                elif full_tool != "notetaker.append_to_note" or is_pronoun:
                     real_n = "; ".join(f"{n.title} (id={n.id})" for n in all_notes[:6]) or "none"
                     return (
                         {
@@ -645,16 +769,19 @@ class TiaraAgentLoop:
             resume_session.updated_at = datetime.now(timezone.utc)
             await db.commit()
 
-        # Contextualize short replies (e.g. "pamify" after "Who would you like to send the message to?")
-        # so Top-K semantic tool retrieval & the ReAct loop preserve full multi-turn intent!
+        # Contextualize short replies & pronoun/ordinal follow-ups ("pamify", "the second one",
+        # "add one more bullet to it", "is it urgent?") so Top-K retrieval & ReAct preserve full multi-turn intent!
         hist_ctx_for_retrieval = ""
-        if history and not resume_session and len(effective_goal.split()) <= 12:
+        if history and not resume_session and (len(effective_goal.split()) <= 16 or _ANAPHORA_CONT_RE.search(effective_goal)):
             last_asst = next((m.get("content", "") for m in reversed(history) if m.get("role") == "assistant"), "")
             prev_user = next((m.get("content", "") for m in reversed(history) if m.get("role") == "user" and m.get("content", "").strip() != effective_goal), "")
-            if last_asst and _ASSISTANT_ASKING_RE.search(last_asst.strip()):
-                hist_ctx_for_retrieval = f" {prev_user} {last_asst[:160]}"
+            if last_asst or prev_user:
+                hist_ctx_for_retrieval = f" {prev_user[:180]} {last_asst[:260]}"
                 if not scratchpad:
-                    scratchpad.append(f'[PRIOR_TURN]: User previously asked: "{prev_user[:160]}" -> Assistant asked: "{last_asst[:160]}" -> User answered: "{effective_goal}"')
+                    scratchpad.append(
+                        f'[PRIOR_TURN]: User previously asked: "{prev_user[:180]}" -> '
+                        f'Assistant replied: "{last_asst[:280]}" -> User now says: "{effective_goal}"'
+                    )
 
         # Retrieve compact Top-K relevant tools across enabled Diadems (cached <2ms)
         retrieval_query = effective_goal + (f" {user_answer}" if user_answer else "") + hist_ctx_for_retrieval
@@ -706,9 +833,9 @@ class TiaraAgentLoop:
             "call `email.list_unread` before creating deadline tasks from email).\n"
             "2. DYNAMIC `ask_user`: ONLY call `ask_user` AFTER running read tools if critical info is still missing or ambiguous "
             "(e.g. `search_contacts` returned multiple fuzzy candidates with no exact match, or channel was NOT specified at all, or message text/email address is missing). "
-            "Provide 2-5 concrete options (`(Recommended) ...` first). NEVER guess or fabricate a contact, email, or schedule.\n"
+            "Provide 2-5 concrete options (`(Recommended) ...` first). NEVER guess or fabricate a contact, email, or schedule, and NEVER call `ask_user` to echo back a direct question from Tobi (like 'is it urgent?') — answer his question with `respond`.\n"
             "3. PARALLEL + SEQUENTIAL CHAINING: You can run up to 6 steps. For independent read tools (e.g. checking calendar + emails + tasks together), run them IN PARALLEL in ONE step using `action: \"tools\"`. For dependent steps, inspect `[OBSERVATION]` then call the next tool.\n"
-            "4. SAFETY: WhatsApp group chats (`@g.us`) are strictly blocked. External sends & calendar writes automatically queue Approval Cards — once an observation says `QUEUED_FOR_APPROVAL`, do NOT call that write tool again; summarize clearly for Tobi in `respond`.\n"
+            "4. SAFETY: WhatsApp group chats (`@g.us`) are strictly blocked — NEVER ask whether a WhatsApp message is personal or group (always assume 1-on-1 DM), NEVER use `send_owner_message` to contact another person (always `send_personal_reply`), NEVER invent message text if Tobi didn't specify what to say, and NEVER print raw `@lid` IDs in replies or options. Once an observation says `QUEUED_FOR_APPROVAL`, do NOT call that write tool again.\n"
             "5. GROUNDING: ALWAYS address Tobi in second person ('you', 'your tasks', 'your emails' — NEVER say 'my tasks' or 'the user'). Reply strictly in English. Output ONLY ONE valid JSON object matching:\n"
             '   - Call 1 tool:        {"action": "tool", "tool": "<diadem>.<tool>", "args": {...}, "thought": "<short reason>"}\n'
             '   - Call tools parallel:{"action": "tools", "calls": [{"tool": "<d>.<t>", "args": {...}}, ...], "thought": "<short reason>"}\n'
@@ -814,12 +941,21 @@ class TiaraAgentLoop:
                     candidate_reply = ""
                 # Auto-promote unanswered-question `respond` into an active `FollowUpSession` so 1-word replies (e.g. "pamify")
                 # ALWAYS resume this exact ReAct scratchpad with all tools instead of dropping into tool-less chat!
-                if (
+                looks_like_question = bool(
                     candidate_reply
+                    and (
+                        _ASSISTANT_ASKING_RE.search(candidate_reply.strip())
+                        or "?" in candidate_reply.strip()[-240:]
+                    )
+                    and not re.search(
+                        r"(?i)(?:let me know if|anything else|need further assistance|need help with|would you like me to help with anything)",
+                        candidate_reply.strip()[-110:],
+                    )
+                )
+                if (
+                    looks_like_question
                     and not collected_approval_cards
                     and ask_rounds_used < MAX_AGENT_ASK_ROUNDS
-                    and _ASSISTANT_ASKING_RE.search(candidate_reply.strip())
-                    and not re.search(r"(?i)(?:let me know if|anything else|need further assistance|need help with)", candidate_reply.strip()[-90:])
                 ):
                     await self._park_open_sessions(db)
                     sess = FollowUpSession(
@@ -978,6 +1114,9 @@ class TiaraAgentLoop:
                     full_tool=ft,
                     args=ta,
                     called_tools=called_tools,
+                    effective_goal=effective_goal,
+                    scratchpad=scratchpad,
+                    history=history,
                 )
                 if intercept is not None:
                     out = intercept

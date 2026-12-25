@@ -102,7 +102,10 @@ _PROMPT_INJECTION_RE = re.compile(
 )
 _DEGENERATE_INPUT_RE = re.compile(r"^[\s?!.,;:\-_*~`]+$")
 _UPDATE_FACT_RE = re.compile(
-    r"(?i)^(?:actually\s+(?:update|change|correct)\s+that[,:\s]+|update\s+my\s+memory[,:\s]+|forget\s+that[,:\s]+)"
+    r"(?i)^(?:actually\s+(?:update|change|correct)\s+that[,:\s]+|update\s+my\s+memory[,:\s]+)"
+)
+_FORGET_FACT_RE = re.compile(
+    r"(?i)^(?:please\s+)?(?:forget\s+(?:that|my|about)?|delete\s+(?:that\s+)?(?:memory|fact)|remove\s+(?:that\s+)?(?:memory|fact))[,:\s]*(.+)$"
 )
 _WAT_TZ = timezone(timedelta(hours=1))
 
@@ -551,8 +554,11 @@ class TiaraOrchestrator:
                 low,
             ):
                 return "waha_whatsapp", "summarize_inbox"
-            # Never hijack "write/draft a casual WhatsApp text..." as a live send!
-            is_casual_draft_req = bool(re.match(r"^(?:please\s+)?(?:write|draft|compose|help\s+me\s+write)\s+", low))
+            # Never hijack "write/draft a casual WhatsApp text..." or explicit "don't send / just draft" as a live send!
+            is_casual_draft_req = bool(
+                re.match(r"^(?:please\s+)?(?:write|draft|compose|help\s+me\s+write)\s+", low)
+                or re.search(r"\b(?:don'?t\s+send|do\s+not\s+send|without\s+sending|just\s+draft(?:\s+it)?|draft\s+only)\b", low)
+            )
             if not is_casual_draft_req and re.search(
                 r"\b(?:message|text|dm|tell|reply\s+to|send\s+(?:a\s+)?(?:wh?a+t?s?a+p+p?|message)\s+to)\s+.+?\s+on\s+wh?a+t?s?a+p+p?\b|"
                 r"^(?:(?:can\s+you|could\s+you|please)\s+)?wh?a+t?s?a+p+p?\s+(?:message|text|reply\s+to)\s+\S+",
@@ -1486,6 +1492,23 @@ class TiaraOrchestrator:
             "approval_card": approval_card,
         }
 
+    @staticmethod
+    def _looks_multi_domain_request(cleaned: str) -> bool:
+        """Detect prompts spanning 2+ independent Diadems (e.g. calendar + email + tasks, or web + calendar)
+        so single-Diadem fast-paths NEVER short-circuit parallel Agent Loop v2 execution."""
+        low = cleaned.lower()
+        domains = (
+            r"\b(google\s+calendar|calendar|schedule|am\s+i\s+free|events?)\b",
+            r"\b(email|emails|inbox|unread)\b",
+            r"\b(tasks?|remind\s+me|deadlines?|priorities)\b",
+            r"\b(whatsapp|recent\s+messages?)\b",
+            r"\b(note|notes|vault)\b",
+            r"\b(search\s+(?:the\s+)?web|web\s+search|weather|exchange\s+rate|latest\s+news)\b",
+            r"\b(calculate|how\s+many\s+days|what\s+time)\b",
+        )
+        hits = sum(1 for pat in domains if re.search(pat, low))
+        return hits >= 2
+
     async def stream_owner_message(
         self,
         db: AsyncSession,
@@ -1646,8 +1669,11 @@ class TiaraOrchestrator:
             yield f"data: {json.dumps({'type': 'done', **res}, ensure_ascii=False)}\n\n"
             return
 
+        multi_domain = (explicit_only := self._extract_slash_diadem(cleaned, active_diadem)[0]) is None and self._looks_multi_domain_request(cleaned)
+
         if (
             scoped_diadem == "sourcing"
+            and not multi_domain
             and user_prompt
             and not re.search(r"https?://", user_prompt)
             and not re.search(r"\b(save|report|brief|vault|note)\b", user_prompt, re.IGNORECASE)
@@ -1659,7 +1685,12 @@ class TiaraOrchestrator:
             yield f"data: {json.dumps({'type': 'done', **res}, ensure_ascii=False)}\n\n"
             return
 
-        if scoped_diadem == "waha_whatsapp" and re.search(r"\b(summary|summarize|summarize_inbox|digest|inbox)\b", user_prompt, re.IGNORECASE) and not re.search(r"\b(recent|from|search|draft|reply|contacts?)\b", user_prompt, re.IGNORECASE):
+        if (
+            scoped_diadem == "waha_whatsapp"
+            and not multi_domain
+            and re.search(r"\b(summary|summarize|summarize_inbox|digest|inbox)\b", user_prompt, re.IGNORECASE)
+            and not re.search(r"\b(recent|from|search|draft|reply|contacts?)\b", user_prompt, re.IGNORECASE)
+        ):
             yield f"data: {json.dumps({'type': 'tool_start', 'diadem': 'waha_whatsapp', 'tool': 'summarize_inbox'}, ensure_ascii=False)}\n\n"
             outcome = await self.registry.execute_with_policy(
                 full_tool_name="waha_whatsapp.summarize_inbox",
@@ -1689,6 +1720,7 @@ class TiaraOrchestrator:
 
         if (
             scoped_diadem == "notetaker"
+            and not multi_domain
             and ":" in user_prompt
             and not re.search(r"https?://|\b\d{1,2}:\d{2}\b", user_prompt)
             and not re.match(r"(?i)^(search|find|list|show|update|edit|append|delete|summarize|ingest)\b", user_prompt)
@@ -1723,6 +1755,23 @@ class TiaraOrchestrator:
                 yield f"data: {json.dumps({'type': 'tool_result', 'ui_card': ui_card}, ensure_ascii=False)}\n\n"
                 yield f"data: {json.dumps({'type': 'done', 'reply': reply, 'learned_fact_key': None, 'diadem_action': diadem_action, 'ui_card': ui_card}, ensure_ascii=False)}\n\n"
                 return
+
+        # Live Memory Forget in `/v1/chat/stream` (`forget my ...` / `forget that ...`)
+        m_forget = _FORGET_FACT_RE.match(cleaned) if not surface_context else None
+        if m_forget and m_forget.group(1).strip():
+            target_q = m_forget.group(1).strip()
+            deleted_fact = await self.memory.forget_fact(db, target_q)
+            if deleted_fact is not None:
+                reply_mem = f"Forgot saved memory (`{deleted_fact.topic_key}`): {deleted_fact.content}"
+                learned_key = deleted_fact.topic_key
+            else:
+                reply_mem = f"I didn't find any saved memory matching '{target_q}' to forget."
+                learned_key = None
+            db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=reply_mem))
+            await db.commit()
+            yield f"data: {json.dumps({'type': 'token', 'text': reply_mem}, ensure_ascii=False)}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'reply': reply_mem, 'learned_fact_key': learned_key}, ensure_ascii=False)}\n\n"
+            return
 
         # Live Memory Learner in `/v1/chat/stream` (handles `btw remember that...` AND `actually update that...`)
         if not surface_context and (_EXPLICIT_TEACH_RE.match(cleaned) or _UPDATE_FACT_RE.match(cleaned)):
@@ -1783,6 +1832,7 @@ class TiaraOrchestrator:
 
         if (
             scoped_diadem == "tasks_calendar"
+            and not multi_domain
             and user_prompt
             and not re.search(r"\b(subtasks?|break\s+down|search|find|sync|google\s+calendar|recurring|every\s+(?:day|week|month)|list\s+all|show\s+all|check\s+priorities|chek|check|meeting|event|tmrw|tomorrow'?s\s+tasks|for\s+tmrw|delete\s+all)\b", user_prompt, re.IGNORECASE)
         ):
@@ -1814,7 +1864,6 @@ class TiaraOrchestrator:
 
         # Multi-Step ReAct Agent Loop v2: handles scoped Diadems AND cross-Diadem actionable workflows
         # with Read-Before-Write verification, live SSE progress, and resumable `ask_user` interrupts!
-        explicit_only = self._extract_slash_diadem(cleaned, active_diadem)[0]
         if (
             not _EXPLICIT_TEACH_RE.match(cleaned)
             and should_use_agent_loop(
