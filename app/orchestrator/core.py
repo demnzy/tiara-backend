@@ -581,9 +581,9 @@ class TiaraOrchestrator:
                 low,
             ):
                 return "__message_dispatch__", cleaned
-            # Channel-unspecified outbound message ("can you message pamify telling him...", "text David I'm on my way")
+            # Channel-unspecified outbound message ("i want to message perry the platypus", "can you message pamify telling him...", "text David I'm on my way")
             if not is_casual_draft_req and re.match(
-                r"^(?:(?:can\s+you|could\s+you|please|help\s+me)\s+)?"
+                r"^(?:(?:can\s+you|could\s+you|please|help\s+me|i\s+(?:want|would\s+like|need)\s+to|i'?d\s+like\s+to)\s+)?"
                 r"(?:message|text|dm|send\s+(?:a\s+)?message\s+to)\s+[a-z0-9]",
                 low,
             ) and not _EMAIL_ADDR_RE.search(cleaned):
@@ -2291,9 +2291,9 @@ class TiaraOrchestrator:
         elif re.search(r"(?i)\b(e-?mail|gmail)\b", s) or _EMAIL_ADDR_RE.search(s):
             channel_hint = "email"
 
-        # Strip leading politeness & verb ("can you message ...", "please text ...", "send a message to ...")
+        # Strip leading politeness & verb ("i want to message ...", "can you message ...", "please text ...", "send a message to ...")
         body = re.sub(
-            r"(?i)^(?:(?:can\s+you|could\s+you|please|help\s+me)\s+)?"
+            r"(?i)^(?:(?:can\s+you|could\s+you|please|help\s+me|i\s+(?:want|would\s+like|need)\s+to|i'?d\s+like\s+to)\s+)?"
             r"(?:send\s+(?:a\s+)?(?:wh?a+t?s?a+p+p?|message)\s+to|reply\s+to|message|text|dm|tell)\s+",
             "",
             s,
@@ -2626,7 +2626,9 @@ class TiaraOrchestrator:
                 candidates = meta.get("candidates") if isinstance(meta.get("candidates"), list) else []
                 picked: dict[str, Any] | None = None
                 ans_low = answer_clean.lower()
-                for c in candidates:
+                if candidates and re.match(r"^(?:yes\b|yeah\b|yep\b|sure\b|ok(?:ay)?\b|confirm\b|correct\b|that\s+one\b|1$)", ans_low):
+                    picked = candidates[0] if isinstance(candidates[0], dict) else None
+                for c in candidates if picked is None else []:
                     if not isinstance(c, dict):
                         continue
                     jid_short = str(c.get("chat_id") or "").split("@", 1)[0]

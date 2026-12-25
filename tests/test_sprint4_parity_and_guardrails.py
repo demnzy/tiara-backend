@@ -187,3 +187,118 @@ def test_task_title_cleanup_and_notetaker_colon_no_hijack(tmp_path: Path) -> Non
             "Here is your note:\n> check PID gains | notes=[[id=033a7e27-0172-406e-a2d4-0c208365c689] PID_NOTE: check PID gains]"
         )
         assert "| notes=[" not in cleaned_obs and "033a7e27" not in cleaned_obs
+
+
+def test_fuzzy_contact_confirm_locks_jid_and_asks_message_text(tmp_path: Path) -> None:
+    """Reproduces Tobi's live 'Perry the Platypus' bug across BOTH Agent Loop v2 and __message_dispatch__:
+    1. Fuzzy contact match -> user clicks '/followup Selected: (Recommended) Yes, send a WhatsApp message now.'
+    2. Must LOCK IN the confirmed fuzzy candidate's real chat_id (NEVER say 'couldn't find the exact contact')
+       and immediately ask what message to send!
+    3. User replies 'Happy Christmas!' -> queues Escalation-First WhatsApp approval card with real chat_id.
+    """
+    app, _, fake_llm = _make_test_app(tmp_path)
+    fuzzy_cand = {"name": "Perry the Platypus", "chat_id": "2348012345640@c.us", "is_group": "false", "score": 0.72}
+
+    async def fake_ranked(target: str, ctx, top_k: int = 5):
+        if target.endswith("@c.us"):
+            return {"name": "Perry the Platypus", "chat_id": target, "is_group": "false", "score": 1.0}, [fuzzy_cand]
+        return None, [fuzzy_cand]
+
+    def _done(text: str) -> dict[str, Any]:
+        return next(e for e in _parse_sse(text) if e.get("type") == "done")
+
+    # --- Path A: Agent Loop v2 ('yo hit up perry the platypus') ---
+    step = {"n": 0}
+
+    async def scripted(messages, **kwargs):
+        step["n"] += 1
+        if step["n"] == 1:
+            return json.dumps({"action": "tool", "tool": "waha_whatsapp.search_contacts", "args": {"query": "perry the platypus"}})
+        if step["n"] == 2:
+            return json.dumps(
+                {
+                    "action": "ask_user",
+                    "question": "Would you like to message Perry the Platypus at +234••••••••40?",
+                    "options": ["(Recommended) Yes, send a WhatsApp message now.", "No, cancel or try another contact."],
+                    "focus_dimension": "WhatsApp DM",
+                }
+            )
+        # Turn 3 after Tobi gives the message text
+        return json.dumps(
+            {
+                "action": "tool",
+                "tool": "waha_whatsapp.send_personal_reply",
+                "args": {"contact_name": "Perry the Platypus", "text": "Happy Christmas!"},
+            }
+        )
+
+    fake_llm.chat = scripted
+
+    with TestClient(app) as client:
+        waha = app.state.orchestrator.registry.diadems["waha_whatsapp"]
+        waha.search_dm_contacts_ranked = fake_ranked
+        headers = _auth_headers(client)
+
+        # Turn 1: triggers Agent Loop v2 -> search_contacts -> ask_user
+        r1 = client.post("/v1/chat/stream", json={"message": "yo message perry the platypus"}, headers=headers)
+        assert r1.status_code == 200
+        d1 = _done(r1.text)
+        assert d1.get("followup_card") and d1["followup_card"]["session_id"]
+        sid1 = d1["followup_card"]["session_id"]
+
+        # Turn 2: tap '(Recommended) Yes, send a WhatsApp message now.' -> must immediately ask what to say!
+        r2 = client.post(
+            "/v1/chat/stream",
+            json={"message": "/followup Selected: (Recommended) Yes, send a WhatsApp message now.", "followup_session_id": sid1},
+            headers=headers,
+        )
+        assert r2.status_code == 200
+        d2 = _done(r2.text)
+        assert "what would you like me to say" in d2["reply"].lower()
+        assert "couldn't find" not in d2["reply"].lower()
+        assert d2.get("followup_card") and d2["followup_card"]["session_id"]
+        sid2 = d2["followup_card"]["session_id"]
+
+        # Turn 3: user gives message text -> guard uses confirmed_contact chat_id -> queues approval!
+        r3 = client.post(
+            "/v1/chat/stream",
+            json={"message": "Happy Christmas!", "followup_session_id": sid2},
+            headers=headers,
+        )
+        assert r3.status_code == 200
+        d3 = _done(r3.text)
+        assert d3.get("approval_card") is not None
+        assert "Happy Christmas!" in d3["approval_card"]["draft_text"]
+        assert "Perry the Platypus" in d3["approval_card"]["draft_text"]
+
+        # --- Path B: __message_dispatch__ ('i want to message perry the platypus') ---
+        m1 = client.post("/v1/chat/stream", json={"message": "i want to message perry the platypus"}, headers=headers)
+        assert m1.status_code == 200
+        md1 = _done(m1.text)
+        assert md1.get("followup_card") and "channel" in md1["followup_card"]["focus_dimension"].lower()
+
+        m2 = client.post(
+            "/v1/chat/stream",
+            json={"message": "/followup Selected: (Recommended) WhatsApp", "followup_session_id": md1["followup_card"]["session_id"]},
+            headers=headers,
+        )
+        md2 = _done(m2.text)
+        assert md2.get("followup_card") and "contact" in md2["followup_card"]["focus_dimension"].lower()
+
+        m3 = client.post(
+            "/v1/chat/stream",
+            json={"message": "/followup Selected: (Recommended) Yes, send a WhatsApp message now.", "followup_session_id": md2["followup_card"]["session_id"]},
+            headers=headers,
+        )
+        md3 = _done(m3.text)
+        assert "what would you like me to tell" in md3["reply"].lower()
+        assert md3.get("followup_card")
+
+        m4 = client.post(
+            "/v1/chat/stream",
+            json={"message": "Happy Christmas!", "followup_session_id": md3["followup_card"]["session_id"]},
+            headers=headers,
+        )
+        md4 = _done(m4.text)
+        assert md4.get("approval_card") is not None
+        assert "Happy Christmas!" in md4["approval_card"]["draft_text"]

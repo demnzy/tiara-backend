@@ -446,6 +446,7 @@ class TiaraAgentLoop:
         effective_goal: str = "",
         scratchpad: list[str] | None = None,
         history: list[dict[str, str]] | None = None,
+        confirmed_contact: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any] | None, dict[str, Any], dict[str, Any] | None]:
         """Enforce hard Python Read-Before-Write & Safety Guards before any mutating/external tool runs.
         Returns `(intercept_outcome_or_None, updated_args, forced_disambiguation_card_or_None)`."""
@@ -494,6 +495,11 @@ class TiaraAgentLoop:
                     args,
                     None,
                 )
+            if not raw_target.endswith(("@c.us", "@lid")):
+                if confirmed_contact and str(confirmed_contact.get("chat_id") or "").endswith(("@c.us", "@lid")):
+                    args["chat_id"] = str(confirmed_contact["chat_id"])
+                    args["contact_name"] = str(confirmed_contact.get("name") or raw_target)
+                    raw_target = args["chat_id"]
             if not raw_target.endswith(("@c.us", "@lid")):
                 waha = self.registry.diadems.get("waha_whatsapp")
                 if waha is not None and hasattr(waha, "search_dm_contacts_ranked"):
@@ -556,9 +562,13 @@ class TiaraAgentLoop:
             orig_intent_txt = prior_user_txt or effective_goal.strip()
             is_open_ended_send_goal = bool(
                 re.match(
-                    r"(?i)^(?:i\s+(?:want|need)\s+to\s+send\s+(?:a\s+)?message|send\s+(?:a\s+)?message|message\s+\S+)\.?$",
+                    r"(?i)^(?:(?:i\s+(?:want|would\s+like|need)\s+to|i'?d\s+like\s+to|can\s+you|please)\s+)?"
+                    r"(?:send\s+(?:a\s+)?(?:wh?a+t?s?a+p+p?\s+)?message(?:\s+to\s+.+)?|(?:message|text|dm|whatsapp|hit\s+up|reach\s+out\s+to)\s+.+)\.?$",
                     orig_intent_txt,
                 )
+            ) and not re.search(
+                r"(?i)(?:[:,]\s*\S|\b(?:say|saying|telling\s+(?:him|her|them)|to\s+say|that\s+\S+)\b)",
+                orig_intent_txt,
             )
             user_answers = [
                 ln.split("]:", 1)[1].strip()
@@ -577,6 +587,7 @@ class TiaraAgentLoop:
             only_recipient_or_channel_answers = (
                 all(
                     a.lower() in ("whatsapp", "email", "1", "2", "3", "4", "5")
+                    or bool(re.match(r"(?i)^(?:yes\b|yeah\b|yep\b|sure\b|ok(?:ay)?\b|confirm\b|correct\b|that\s+one\b)", a))
                     or a.lower() in raw_target.lower()
                     or (contact_lbl and a.lower() in contact_lbl)
                     or any(a.lower() in sq for sq in searched_queries)
@@ -588,7 +599,6 @@ class TiaraAgentLoop:
             if not msg_text or (
                 is_open_ended_send_goal
                 and only_recipient_or_channel_answers
-                and not re.search(r"(?i)\b(say|saying|tell\s+.+\s+that|happy|congrat|meet|reply)\b", orig_intent_txt)
             ):
                 who = args.get("contact_name") or args.get("chat_id")
                 return (
@@ -745,9 +755,12 @@ class TiaraAgentLoop:
         last_diadem_action: dict[str, Any] | None = None
         called_signatures: set[str] = set()
         called_tools: set[str] = set()
+        last_contact_candidates: list[dict[str, Any]] = []
+        confirmed_contact: dict[str, Any] | None = None
         effective_goal = user_goal
 
         # Rehydrate persisted ReAct state if resuming from an `ask_user` interrupt
+        just_confirmed_contact = False
         if resume_session is not None:
             effective_goal = resume_session.goal or user_goal
             prior_asked_questions = [str(q).strip() for q in (resume_session.asked_questions_json or []) if str(q).strip()]
@@ -760,14 +773,103 @@ class TiaraAgentLoop:
                     collected_ui_cards = list(st.get("ui_cards") or [])
                     collected_approval_cards = list(st.get("approval_cards") or [])
                     called_tools = set(st.get("called_tools") or [])
+                    last_contact_candidates = list(st.get("last_contact_candidates") or [])
+                    confirmed_contact = st.get("confirmed_contact") if isinstance(st.get("confirmed_contact"), dict) else None
                     break
             last_q = prior_asked_questions[-1] if prior_asked_questions else "Clarification"
+            clean_ans = ""
             if user_answer:
-                clean_ans = re.sub(r"(?i)^\(recommended\)\s*", "", user_answer.strip()).strip()
+                clean_ans = re.sub(r"(?i)^(?:selected:\s*)?(?:\(recommended\)\s*)?", "", user_answer.strip()).strip()
                 scratchpad.append(f'[USER_ANSWER to "{last_q}"]: {clean_ans}')
+            # Resolve contact confirmation from prior fuzzy candidates so we NEVER re-fail lookup on a confirmed contact!
+            if clean_ans and last_contact_candidates and confirmed_contact is None:
+                ans_low = clean_ans.lower()
+                if re.match(r"^(?:no\b|nope\b|cancel\b|wrong\b|try\s+another\b)", ans_low):
+                    last_contact_candidates = []
+                elif re.match(r"^(?:yes\b|yeah\b|yep\b|sure\b|ok(?:ay)?\b|confirm\b|correct\b|that\s+one\b|1$)", ans_low):
+                    confirmed_contact = last_contact_candidates[0]
+                    just_confirmed_contact = True
+                else:
+                    if ans_low.isdigit() and 1 <= int(ans_low) <= len(last_contact_candidates):
+                        confirmed_contact = last_contact_candidates[int(ans_low) - 1]
+                        just_confirmed_contact = True
+                    else:
+                        for cand in last_contact_candidates:
+                            cname = str(cand.get("name") or "").lower()
+                            jid_short = str(cand.get("chat_id") or "").split("@", 1)[0]
+                            if (cname and cname in ans_low) or (jid_short and jid_short in clean_ans):
+                                confirmed_contact = cand
+                                just_confirmed_contact = True
+                                break
+                if confirmed_contact is not None:
+                    scratchpad.append(
+                        f"[CONFIRMED_CONTACT]: {confirmed_contact.get('name')} (chat_id={confirmed_contact.get('chat_id')}) "
+                        "— Tobi ALREADY confirmed this exact contact. DO NOT call search_contacts again."
+                    )
             resume_session.status = "completed"
             resume_session.updated_at = datetime.now(timezone.utc)
             await db.commit()
+
+            # If Tobi just confirmed the contact on a message goal with NO message text yet,
+            # ask what to send immediately instead of wasting 90s spinning or re-failing lookup!
+            goal_has_no_message_body = bool(
+                re.search(
+                    r"(?i)\b(?:send\s+(?:a\s+)?(?:wh?a+t?s?a+p+p?\s+)?message(?:\s+to\s+.+)?|(?:message|text|dm|whatsapp|hit\s+up|reach\s+out\s+to)\s+\S+)",
+                    effective_goal.strip(),
+                )
+            ) and not re.search(
+                r"(?i)(?:[:,]\s*\S|\b(?:say|saying|telling\s+(?:him|her|them)|to\s+say|that\s+\S+)\b)",
+                effective_goal.strip(),
+            )
+            if just_confirmed_contact and confirmed_contact and goal_has_no_message_body:
+                who = str(confirmed_contact.get("name") or confirmed_contact.get("chat_id") or "them")
+                q_msg = f"Got it — **{who}** on WhatsApp. What would you like me to say?"
+                await self._park_open_sessions(db)
+                next_sess = FollowUpSession(
+                    goal=effective_goal,
+                    qa_pairs_json=[
+                        {
+                            "agent_state": {
+                                "scratchpad": scratchpad,
+                                "scoped_diadem": scoped_diadem,
+                                "ask_rounds_used": ask_rounds_used + 1,
+                                "ui_cards": collected_ui_cards,
+                                "approval_cards": collected_approval_cards,
+                                "called_tools": sorted(called_tools),
+                                "last_contact_candidates": last_contact_candidates,
+                                "confirmed_contact": confirmed_contact,
+                            }
+                        }
+                    ],
+                    asked_questions_json=[*prior_asked_questions, q_msg],
+                    deliverable_kind="agent_loop",
+                    status="awaiting_answer",
+                )
+                db.add(next_sess)
+                await db.commit()
+                await db.refresh(next_sess)
+                fu_card = {
+                    "session_id": next_sess.id,
+                    "question": q_msg,
+                    "options": [],
+                    "context_note": "",
+                    "focus_dimension": "Message Content",
+                    "gaps_remaining": 1,
+                    "ready_for_plan": False,
+                    "round": ask_rounds_used + 1,
+                    "proactive": True,
+                }
+                yield {"type": "followup_card", "followup": fu_card}
+                yield {
+                    "type": "done",
+                    "reply": q_msg,
+                    "learned_fact_key": None,
+                    "diadem_action": last_diadem_action,
+                    "ui_card": collected_ui_cards[-1] if collected_ui_cards else None,
+                    "approval_card": collected_approval_cards[-1] if collected_approval_cards else None,
+                    "followup_card": fu_card,
+                }
+                return
 
         # Contextualize short replies & pronoun/ordinal follow-ups ("pamify", "the second one",
         # "add one more bullet to it", "is it urgent?") so Top-K retrieval & ReAct preserve full multi-turn intent!
@@ -969,6 +1071,8 @@ class TiaraAgentLoop:
                                     "ui_cards": collected_ui_cards,
                                     "approval_cards": collected_approval_cards,
                                     "called_tools": sorted(called_tools),
+                                    "last_contact_candidates": last_contact_candidates,
+                                    "confirmed_contact": confirmed_contact,
                                 }
                             }
                         ],
@@ -1036,6 +1140,8 @@ class TiaraAgentLoop:
                                 "ui_cards": collected_ui_cards,
                                 "approval_cards": collected_approval_cards,
                                 "called_tools": sorted(called_tools),
+                                "last_contact_candidates": last_contact_candidates,
+                                "confirmed_contact": confirmed_contact,
                             }
                         }
                     ],
@@ -1117,6 +1223,7 @@ class TiaraAgentLoop:
                     effective_goal=effective_goal,
                     scratchpad=scratchpad,
                     history=history,
+                    confirmed_contact=confirmed_contact,
                 )
                 if intercept is not None:
                     out = intercept
@@ -1142,6 +1249,15 @@ class TiaraAgentLoop:
             for full_tool, d_name, t_name, guarded_args, outcome, disambig in batch_results:
                 if disambig is not None:
                     pending_disambiguation = disambig
+                # Capture ranked WhatsApp contact candidates so FollowUp confirmation locks in the exact chat_id
+                if full_tool in ("waha_whatsapp.search_contacts", "waha_whatsapp.send_personal_reply"):
+                    _res_d = (outcome.get("result") or {}).get("data") if isinstance(outcome.get("result"), dict) else None
+                    if isinstance(_res_d, dict):
+                        if isinstance(_res_d.get("exact_match"), dict) and _res_d["exact_match"].get("chat_id"):
+                            confirmed_contact = _res_d["exact_match"]
+                            last_contact_candidates = [_res_d["exact_match"]]
+                        elif isinstance(_res_d.get("candidates"), list) and _res_d["candidates"]:
+                            last_contact_candidates = [c for c in _res_d["candidates"][:5] if isinstance(c, dict) and c.get("chat_id")]
                 obs = _compact_observation(full_tool, outcome)
                 scratchpad.append(f"Step {step_num} `{full_tool}`({json.dumps(guarded_args, ensure_ascii=False)[:140]}) -> [OBSERVATION] {obs}")
 
@@ -1197,6 +1313,8 @@ class TiaraAgentLoop:
                                 "ui_cards": collected_ui_cards,
                                 "approval_cards": collected_approval_cards,
                                 "called_tools": sorted(called_tools),
+                                "last_contact_candidates": last_contact_candidates,
+                                "confirmed_contact": confirmed_contact,
                             }
                         }
                     ],
