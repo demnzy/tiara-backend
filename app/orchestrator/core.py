@@ -450,16 +450,26 @@ class TiaraOrchestrator:
                 return None, cleaned, None, False
 
             if not followup_session_id:
-                # Escape & park an implicit open session when the user issues a brand-new imperative command
-                # (e.g. "give me a list of all my whatsapp contacts", "show my tasks", "check my email")
+                # Escape & park an implicit open session when the user issues a brand-new imperative command,
+                # conversational draft/edit instruction, or multi-word unrelated query while in a contact picker!
                 looks_new_command = bool(
                     re.match(
                         r"(?i)^(?:give\s+me|list|show\s+(?:me|all)|get\s+(?:me|my)|check\s+my|find\s+my|search\s+my|"
-                        r"summarize\s+my|create\s+a|add\s+a|schedule\s+a|remind\s+me)\b",
+                        r"summarize\s+my|create\s+a|add\s+a|schedule\s+a|remind\s+me|"
+                        r"write\s+(?:a|an|me)|draft\s+(?:a|an|me)|compose\s+|calculate\s+|compute\s+|"
+                        r"did\s+anyone|has\s+anyone|any\s+(?:new|recent|urgent))\b",
                         cleaned,
                     )
                 )
-                if looks_new_command and len(cleaned.split()) >= 3:
+                is_draft_or_edit_on_picker = session.deliverable_kind in (
+                    "whatsapp_pick_contact",
+                    "msg_channel",
+                    "email_need_address",
+                ) and (
+                    bool(re.search(r"(?i)\b(?:don'?t\s+send|do\s+not\s+send|just\s+draft|make\s+it\s+(?:shorter|longer|warmer|more|casual|formal)|rewrite|polish)\b", cleaned))
+                    or (len(cleaned.split()) >= 6 and "@" not in cleaned and not re.match(r"^\+?\d{7,}$", cleaned.strip()))
+                )
+                if (looks_new_command and len(cleaned.split()) >= 3) or is_draft_or_edit_on_picker:
                     session.status = "parked"
                     await db.commit()
                     return None, cleaned, None, False
@@ -536,7 +546,7 @@ class TiaraOrchestrator:
 
         # 3. Daily briefing intent
         if "daily_briefing" in self.registry.diadems and re.search(
-            r"\b(morning\s+briefing|daily\s+briefing|give\s+me\s+(?:my\s+)?briefing)\b", low
+            r"\b(morning\s+briefing|daily\s+briefing|give\s+me\s+(?:my\s+)?briefing|brief\s+me(?:\s+on\s+my\s+day)?)\b", low
         ):
             return "daily_briefing", cleaned
 
@@ -563,21 +573,33 @@ class TiaraOrchestrator:
         ):
             return "google_calendar", cleaned
 
-        # 6b. Personal WhatsApp Digest OR Outbound Messaging (WhatsApp OR channel-unspecified -> asks WhatsApp vs Email!)
+        # 6b. Personal WhatsApp Digest, Inbound Checks, OR Outbound Messaging (WhatsApp OR channel-unspecified)
         if "waha_whatsapp" in self.registry.diadems:
             if re.search(
                 r"\b(summarize\s+my\s+whatsapp|whatsapp\s+(?:summary|digest|inbox)|any\s+urgent\s+whatsapp)\b",
                 low,
             ):
                 return "waha_whatsapp", "summarize_inbox"
+            # Inbound read check ("did anyone message me on whatsapp recently?", "who texted me?") MUST NEVER route to outbound contact send!
+            is_inbound_check = bool(
+                re.search(
+                    r"(?i)\b(?:did\s+any(?:one|body)\s+(?:message|text|dm|ping|whatsapp)|"
+                    r"has\s+any(?:one|body)\s+(?:messaged|texted)|any\s+(?:new|recent|unread)\s+(?:whatsapp|messages?)|"
+                    r"who\s+(?:messaged|texted|dm'?d)\s+me)\b",
+                    low,
+                )
+                or re.match(r"^(?:did|has|have|who|were\s+there|is\s+there)\b.*\bwh?a+t?s?a+p+p?\b", low)
+            )
+            if is_inbound_check:
+                return "waha_whatsapp", cleaned
             # Never hijack "write/draft a casual WhatsApp text..." or explicit "don't send / just draft" as a live send!
             is_casual_draft_req = bool(
-                re.match(r"^(?:please\s+)?(?:write|draft|compose|help\s+me\s+write)\s+", low)
+                re.match(r"^(?:please\s+)?(?:write|draft|compose|help\s+me\s+write|make\s+it)\s+", low)
                 or re.search(r"\b(?:don'?t\s+send|do\s+not\s+send|without\s+sending|just\s+draft(?:\s+it)?|draft\s+only)\b", low)
             )
             if not is_casual_draft_req and re.search(
-                r"\b(?:message|text|dm|tell|reply\s+to|send\s+(?:a\s+)?(?:wh?a+t?s?a+p+p?|message)\s+to)\s+.+?\s+on\s+wh?a+t?s?a+p+p?\b|"
-                r"^(?:(?:can\s+you|could\s+you|please)\s+)?wh?a+t?s?a+p+p?\s+(?:message|text|reply\s+to)\s+\S+",
+                r"\b(?:message|text|dm|tell|reply\s+to|send\s+(?:a\s+)?(?:wh?a+t?s?a+p+p?|message)\s+to)\s+(?!me\b).+?\s+on\s+wh?a+t?s?a+p+p?\b|"
+                r"^(?:(?:can\s+you|could\s+you|please)\s+)?wh?a+t?s?a+p+p?\s+(?:message|text|reply\s+to)\s+(?!me\b)\S+",
                 low,
             ):
                 return "__message_dispatch__", cleaned
@@ -2406,6 +2428,7 @@ class TiaraOrchestrator:
         override_recipient: str | None = None,
         override_message: str | None = None,
         channel_hint: str | None = None,
+        override_display_name: str | None = None,
     ) -> dict[str, Any]:
         """Dynamic Pre-Queue Messaging Dispatcher:
         1. If channel (WhatsApp vs Email) is unspecified -> Follow-Up asks which channel.
@@ -2586,15 +2609,18 @@ class TiaraOrchestrator:
             }
 
         # Exact contact resolved! If message text wasn't specified, ask what to tell them instead of inventing fluff!
+        display_who = (override_display_name or "").strip() or str(exact["name"] or exact["chat_id"])
+        if display_who.endswith("@lid"):
+            display_who = "this contact"
         if not msg_text:
             await self._park_open_followup_sessions(db, status="parked")
-            q = f"What would you like me to tell **{exact['name']}** on WhatsApp?"
+            q = f"What would you like me to tell **{display_who}** on WhatsApp?"
             sess = FollowUpSession(
                 goal=raw_text,
                 qa_pairs_json=[
                     {
                         "meta": {
-                            "contact_name": exact["name"],
+                            "contact_name": display_who,
                             "chat_id": exact["chat_id"],
                         }
                     }
@@ -2725,6 +2751,9 @@ class TiaraOrchestrator:
                         channel_hint="whatsapp",
                     )
                 pending_msg = str(meta.get("message") or "").strip()
+                picked_name = str(picked.get("name") or "").strip()
+                if picked_name.endswith("@lid"):
+                    picked_name = ""
                 if not pending_msg:
                     return await self._handle_message_dispatch(
                         db=db,
@@ -2733,6 +2762,7 @@ class TiaraOrchestrator:
                         override_recipient=str(picked["chat_id"]),
                         override_message="",
                         channel_hint="whatsapp",
+                        override_display_name=picked_name or None,
                     )
                 return await self._queue_verified_whatsapp_approval(
                     db=db,

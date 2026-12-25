@@ -80,16 +80,25 @@ class WAHAWhatsAppDiadem(BaseDiadem):
         directory: list[dict[str, Any]] = []
         seen_jids: set[str] = set()
 
+        def _is_masked_display(lbl: str) -> bool:
+            return ("∙" in lbl or "•" in lbl) and any(ch.isdigit() for ch in lbl)
+
         def _add(name: str, jid: str, aliases: list[str], recency_bonus: float = 0.0) -> None:
             if not jid or jid.endswith(("@g.us", "@broadcast", "@newsletter")):
                 return
+            if jid.endswith("@s.whatsapp.net"):
+                jid = jid.split("@", 1)[0] + "@c.us"
             if "@" not in jid:
                 d = "".join(ch for ch in jid if ch.isdigit())
                 if not d:
                     return
                 jid = f"{d}@c.us"
+            bare_digits = jid.split("@", 1)[0]
+            if jid.endswith("@c.us") and (not bare_digits.isdigit() or len(bare_digits) < 7):
+                return
+            clean_name = (name or "").strip()
             if jid in seen_jids:
-                # Merge extra aliases into existing entry
+                # Merge extra aliases into existing entry without letting masked placeholders overwrite real names
                 for existing in directory:
                     if existing["chat_id"] == jid:
                         for al in aliases:
@@ -97,15 +106,20 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                                 existing["aliases"].append(al)
                         if recency_bonus > existing["recency_bonus"]:
                             existing["recency_bonus"] = recency_bonus
-                        if existing["name"] == jid and name and name != jid:
-                            existing["name"] = name
+                        if (
+                            (existing["name"] == jid or _is_masked_display(existing["name"]))
+                            and clean_name
+                            and clean_name != jid
+                            and not _is_masked_display(clean_name)
+                        ):
+                            existing["name"] = clean_name
                         break
                 return
             seen_jids.add(jid)
-            clean_aliases = [a.strip() for a in [name, *aliases] if a and a.strip()]
+            clean_aliases = [a.strip() for a in [clean_name, *aliases] if a and a.strip()]
             directory.append(
                 {
-                    "name": (name or "").strip() or jid,
+                    "name": clean_name or jid,
                     "chat_id": jid,
                     "aliases": clean_aliases or [jid],
                     "is_group": "false",
@@ -166,7 +180,11 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                         lid_to_pn: dict[str, str] = {}
                         for entry in lr.json():
                             if isinstance(entry, dict) and entry.get("lid") and entry.get("pn"):
-                                lid_to_pn[str(entry["lid"]).strip()] = str(entry["pn"]).strip()
+                                lid_val = str(entry["lid"]).strip()
+                                pn_raw = str(entry["pn"]).strip()
+                                pn_digits = "".join(ch for ch in pn_raw.split("@", 1)[0] if ch.isdigit())
+                                pn_norm = f"{pn_digits}@c.us" if pn_digits else pn_raw.replace("@s.whatsapp.net", "@c.us")
+                                lid_to_pn[lid_val] = pn_norm
                         if lid_to_pn:
                             by_jid = {d["chat_id"]: d for d in directory}
                             to_drop: set[str] = set()
@@ -185,6 +203,30 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                     pass
         except Exception:
             pass
+
+        # Also deduplicate masked @lid chat entries sharing the same normalized real alias with an @c.us contact
+        cus_by_norm: dict[str, dict[str, Any]] = {}
+        for d in directory:
+            if str(d["chat_id"]).endswith("@c.us") and not _is_masked_display(d["name"]):
+                nk = self._norm_contact_text(d["name"])
+                if nk:
+                    cus_by_norm[nk] = d
+        deduped: list[dict[str, Any]] = []
+        for d in directory:
+            if str(d["chat_id"]).endswith("@lid"):
+                matched_cus = next(
+                    (
+                        cus_by_norm[self._norm_contact_text(al)]
+                        for al in d["aliases"]
+                        if self._norm_contact_text(al) in cus_by_norm
+                    ),
+                    None,
+                )
+                if matched_cus is not None:
+                    matched_cus["recency_bonus"] = max(matched_cus["recency_bonus"], d["recency_bonus"])
+                    continue
+            deduped.append(d)
+        directory = deduped
 
         # 2. Local Tiara Contacts DB
         try:
@@ -296,7 +338,12 @@ class WAHAWhatsAppDiadem(BaseDiadem):
             return None, []
         if clean.endswith("@g.us"):
             return {"name": clean, "chat_id": clean, "is_group": "true", "score": 1.0}, []
-        if clean.endswith(("@c.us", "@lid")):
+        if clean.endswith("@lid"):
+            name_map = await self._build_jid_name_map(ctx)
+            resolved = name_map.get(clean) or name_map.get(clean.split("@", 1)[0]) or clean
+            hit = {"name": resolved, "chat_id": clean, "is_group": "false", "score": 1.0}
+            return hit, [hit]
+        if clean.endswith("@c.us"):
             hit = {"name": clean, "chat_id": clean, "is_group": "false", "score": 1.0}
             return hit, [hit]
         digits = "".join(ch for ch in clean if ch.isdigit())
