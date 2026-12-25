@@ -170,6 +170,90 @@ class WAHAWhatsAppDiadem(BaseDiadem):
 
         return directory
 
+    async def _build_jid_name_map(self, ctx: DiademContext) -> dict[str, str]:
+        """Build a lookup map from `@lid`, `@c.us`, `@g.us`, and bare digits -> real contact/group display names."""
+        name_map: dict[str, str] = {}
+
+        def _put(jid: str, display: str) -> None:
+            j = (jid or "").strip()
+            d = (display or "").strip()
+            if not j or not d or d == j or d.endswith(("@lid", "@c.us", "@g.us")):
+                return
+            name_map[j] = d
+            bare = j.split("@", 1)[0]
+            if bare and bare not in name_map:
+                name_map[bare] = d
+
+        # 1. Local Contacts DB
+        try:
+            rows = (await ctx.db.execute(select(Contact))).scalars().all()
+            for c in rows:
+                if c.phone_e164 and c.name:
+                    _put(c.phone_e164, c.name)
+        except Exception:
+            pass
+
+        # 2. Live WAHA contacts + chats overview + LID mapping
+        try:
+            base_url, api_key, session = self._resolve_endpoint("personal", ctx.settings)
+            headers = {"X-Api-Key": api_key} if api_key else {}
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                try:
+                    cr = await client.get(f"{base_url}/api/contacts/all", params={"session": session}, headers=headers)
+                    if cr.status_code == 200 and isinstance(cr.json(), list):
+                        for ct in cr.json():
+                            if not isinstance(ct, dict):
+                                continue
+                            jid = str(ct.get("id") or "")
+                            disp = str(ct.get("name") or ct.get("pushname") or ct.get("shortName") or "").strip()
+                            if jid and disp:
+                                _put(jid, disp)
+                except Exception:
+                    pass
+                try:
+                    ov = await client.get(f"{base_url}/api/{session}/chats/overview", params={"limit": 150}, headers=headers)
+                    if ov.status_code == 200 and isinstance(ov.json(), list):
+                        for ch in ov.json():
+                            jid = str(ch.get("id") or "")
+                            disp = str(ch.get("name") or "").strip()
+                            if jid and disp:
+                                _put(jid, disp)
+                except Exception:
+                    pass
+                try:
+                    lr = await client.get(f"{base_url}/api/{session}/lids", params={"limit": 200}, headers=headers)
+                    if lr.status_code == 200 and isinstance(lr.json(), list):
+                        for entry in lr.json():
+                            if not isinstance(entry, dict):
+                                continue
+                            lid = str(entry.get("lid") or "")
+                            pn = str(entry.get("pn") or "")
+                            if lid and pn:
+                                resolved = name_map.get(pn) or name_map.get(pn.split("@", 1)[0])
+                                if resolved:
+                                    _put(lid, resolved)
+                                else:
+                                    _put(lid, "+" + pn.split("@", 1)[0])
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        return name_map
+
+    @staticmethod
+    def _resolve_sender_display(raw_sender: str, name_map: dict[str, str]) -> str:
+        s = (raw_sender or "").strip()
+        if not s:
+            return "Unknown"
+        if s in name_map:
+            return name_map[s]
+        bare = s.split("@", 1)[0]
+        if bare in name_map:
+            return name_map[bare]
+        if s.endswith("@c.us") and bare.isdigit():
+            return f"+{bare}"
+        return s
+
     async def search_dm_contacts_ranked(
         self, target: str, ctx: DiademContext, top_k: int = 5
     ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
@@ -342,6 +426,18 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                     },
                 },
                 default_tier=self.get_tool_default_tier("list_contacts"),
+            ),
+            ToolSpec(
+                diadem_name=self.name,
+                name="get_recent_messages",
+                description="Read-only: return the N most recent personal WhatsApp messages with real resolved contact names (never raw @lid IDs).",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "limit": {"type": "integer", "description": "Number of recent messages (default 5)"},
+                    },
+                },
+                default_tier=self.get_tool_default_tier("get_recent_messages"),
             ),
             ToolSpec(
                 diadem_name=self.name,
@@ -527,6 +623,42 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                 summary="\n".join(lines),
             )
 
+        if tool_name == "get_recent_messages":
+            limit = max(1, min(20, int(args.get("limit") or 5)))
+            name_map = await self._build_jid_name_map(ctx)
+            rows = (
+                await ctx.db.execute(
+                    select(MessageLog)
+                    .where(MessageLog.channel == "waha_personal", MessageLog.direction == "inbound")
+                    .order_by(MessageLog.created_at.desc())
+                    .limit(limit * 3)
+                )
+            ).scalars().all()
+            items: list[dict[str, str]] = []
+            for r in rows:
+                s = str(r.sender or "")
+                if s.endswith(("@broadcast", "@newsletter")) or s == "status@broadcast":
+                    continue
+                display = self._resolve_sender_display(s, name_map)
+                kind = "Group" if s.endswith("@g.us") else "DM"
+                items.append(
+                    {
+                        "sender": display,
+                        "raw_sender": s,
+                        "kind": kind,
+                        "body": " ".join((r.content or "").split())[:240],
+                        "time": r.created_at.strftime("%b %d %H:%M UTC") if r.created_at else "recent",
+                    }
+                )
+                if len(items) >= limit:
+                    break
+            if not items:
+                return ToolResult(ok=True, data={"messages": []}, summary="No recent inbound WhatsApp messages found.")
+            lines = [f"### {len(items)} Most Recent WhatsApp Messages"]
+            for i, m in enumerate(items, start=1):
+                lines.append(f'{i}. **[{m["kind"]}] {m["sender"]}** ({m["time"]}): "{m["body"]}"')
+            return ToolResult(ok=True, data={"messages": items}, summary="\n".join(lines))
+
         if tool_name == "summarize_inbox":
             hours = max(1, min(168, int(args.get("hours", 24))))
             limit = max(5, min(100, int(args.get("limit", 50))))
@@ -684,24 +816,29 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                     if len(body_key) >= 24:
                         by_body_key[body_key] = entry
 
+            name_map = await self._build_jid_name_map(ctx)
             verbatim_items: list[dict[str, str]] = []
             numbered_lines: list[str] = []
             for i, d in enumerate(deduped):
-                sender_label = " & ".join(d["senders"])
-                line = f'- [{d["kind"]}] {sender_label}: "{d["body"]}"'
-                verbatim_items.append({"kind": d["kind"], "sender": sender_label, "body": d["body"], "line": line})
+                resolved_senders = [self._resolve_sender_display(s, name_map) for s in d["senders"]]
+                is_any_group = d["kind"] == "Group" or any(str(s).endswith("@g.us") for s in d["senders"])
+                kind_lbl = "Group" if is_any_group else "DM"
+                sender_label = " & ".join(dict.fromkeys(resolved_senders))
+                line = f'- [{kind_lbl}] {sender_label}: "{d["body"]}"'
+                verbatim_items.append({"kind": kind_lbl, "sender": sender_label, "body": d["body"], "line": line})
                 numbered_lines.append(f"[{i}] {line}")
 
             sys_p = (
                 f"You are Tiara, {ctx.settings.owner_name}'s Chief-of-Staff WhatsApp Intelligence Profiler (READ-ONLY).\n"
                 "Analyze the numbered messages below and output ONLY a single valid JSON object in English:\n"
-                '{"executive_summary": "<2-3 crisp sentences synthesizing what actually matters across these messages — zero invented facts>", '
+                '{"executive_summary": "<2-3 crisp sentences speaking DIRECTLY to Tobi as \'you\'/\'your\' (NEVER say \'The user\' or \'Tobi has\') — zero invented facts>", '
                 '"urgent_indices": [<int indices of direct personal requests or real deadlines>], '
-                '"recommended_actions": [{"label": "<short 3-6 word button label>", "prompt": "<exact /calendar, /tasks, or /whatsapp command Tiara can run>"}]}\n'
+                '"recommended_actions": [{"label": "<specific 3-6 word action naming the person/topic, NEVER generic \'Create Task\' or \'Add to Calendar\'>", "prompt": "<exact /calendar, /tasks, or /whatsapp command Tiara can run>"}]}\n'
                 "Rules:\n"
+                "- ALWAYS address Tobi in second person ('You have...', 'Your...'). NEVER write 'The user' or 'Tobi has'.\n"
                 "- Base every summary sentence and recommended action STRICTLY on facts written in the messages.\n"
-                "- Recommend 0 to 3 high-value concrete actions (e.g. adding an announced event to /calendar, creating a /tasks item, or drafting a /whatsapp reply to a DM).\n"
-                "- Casual greetings, memes, and religious broadcasts are NOT urgent."
+                "- Recommend 0 to 3 SPECIFIC concrete actions (e.g. 'Send receipt to Pammy', 'Reply to David about Friday') — return [] if nothing actionable.\n"
+                "- OTP/verification codes, casual greetings, memes, and broadcasts are NOT urgent."
             )
             exec_summary = ""
             urgent_idx: set[int] = set()

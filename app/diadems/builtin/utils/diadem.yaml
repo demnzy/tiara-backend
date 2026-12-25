@@ -1,0 +1,11 @@
+name: utils
+version: "1.0.0"
+type: python
+entrypoint: "app.diadems.builtin.utils.plugin:UtilsDiadem"
+description: "Deterministic calculator, GPA/budget math, live Minna WAT clock, and exact date countdown utilities."
+enabled_by_default: true
+tools:
+  calculate:
+    default_tier: auto_act
+  date_info:
+    default_tier: auto_act

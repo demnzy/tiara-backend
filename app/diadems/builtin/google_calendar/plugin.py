@@ -94,7 +94,7 @@ class GoogleCalendarDiadem(BaseDiadem):
             ToolSpec(
                 diadem_name=self.name,
                 name="list_events",
-                description="List upcoming events from Tobi's Google Calendar, optionally filtered by keyword or days ahead.",
+                description="List upcoming Google Calendar events WITH TITLES, times, and locations (use this whenever asked 'what does my calendar look like' or 'what events do I have').",
                 input_schema={
                     "type": "object",
                     "properties": {
@@ -108,10 +108,13 @@ class GoogleCalendarDiadem(BaseDiadem):
             ToolSpec(
                 diadem_name=self.name,
                 name="check_availability",
-                description="Check busy/free time windows on Tobi's Google Calendar for the next N days.",
+                description="Check whether Tobi is free or busy in a specific time window (morning/afternoon/evening/all_day) in WAT.",
                 input_schema={
                     "type": "object",
-                    "properties": {"days_ahead": {"type": "integer", "description": "Days ahead to check (default 2)."}},
+                    "properties": {
+                        "days_ahead": {"type": "integer", "description": "Days ahead to check (default 2)."},
+                        "window": {"type": "string", "description": "Optional window: 'morning' (6am-12pm), 'afternoon' (12pm-5pm), 'evening' (5pm-10pm), or 'all_day'."},
+                    },
                 },
                 default_tier=self.get_tool_default_tier("check_availability"),
             ),
@@ -225,6 +228,12 @@ class GoogleCalendarDiadem(BaseDiadem):
 
         if tool_name == "check_availability":
             days_ahead = max(1, min(14, int(args.get("days_ahead", 2))))
+            window = str(args.get("window") or "all_day").strip().lower()
+            window_hours = {
+                "morning": (6, 12),
+                "afternoon": (12, 17),
+                "evening": (17, 22),
+            }.get(window)
             body = {
                 "timeMin": now.isoformat(),
                 "timeMax": (now + timedelta(days=days_ahead)).isoformat(),
@@ -242,12 +251,33 @@ class GoogleCalendarDiadem(BaseDiadem):
             except Exception as exc:
                 return ToolResult(ok=False, error=f"FreeBusy check failed: {exc}")
 
-            if not busy:
-                summary = f"You are completely free over the next {days_ahead} day(s)."
+            filtered_busy: list[dict[str, Any]] = []
+            for b in busy:
+                if window_hours is None:
+                    filtered_busy.append(b)
+                    continue
+                try:
+                    s_dt = datetime.fromisoformat(str(b.get("start", "")).replace("Z", "+00:00")).astimezone(_WAT)
+                    e_dt = datetime.fromisoformat(str(b.get("end", "")).replace("Z", "+00:00")).astimezone(_WAT)
+                    w_s, w_e = window_hours
+                    if s_dt.hour < w_e and (e_dt.hour > w_s or (e_dt.hour == w_s and e_dt.minute > 0)):
+                        filtered_busy.append(b)
+                except ValueError:
+                    filtered_busy.append(b)
+
+            is_free = len(filtered_busy) == 0
+            if is_free:
+                lbl = f"during the {window} (WAT)" if window_hours else f"over the next {days_ahead} day(s)"
+                summary = f"You are completely **free** {lbl}."
             else:
-                lines = [f"- {_fmt_local_dt(b.get('start', ''))} -> {_fmt_local_dt(b.get('end', ''))}" for b in busy[:8]]
-                summary = f"### Busy Blocks (Next {days_ahead} Day(s))\n" + "\n".join(lines)
-            return ToolResult(ok=True, data={"busy": busy}, summary=summary)
+                lines = [f"- {_fmt_local_dt(b.get('start', ''))} -> {_fmt_local_dt(b.get('end', ''))}" for b in filtered_busy[:8]]
+                lbl = f"({window.title()} WAT, Next {days_ahead} Day(s))" if window_hours else f"(Next {days_ahead} Day(s))"
+                summary = f"### Busy Blocks {lbl}\n" + "\n".join(lines)
+            return ToolResult(
+                ok=True,
+                data={"busy": filtered_busy, "window": window, "is_free_in_window": is_free},
+                summary=summary,
+            )
 
         if tool_name == "create_event":
             title = str(args.get("summary") or "").strip()

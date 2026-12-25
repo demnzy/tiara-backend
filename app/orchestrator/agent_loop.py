@@ -24,7 +24,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
-from app.db.models import Contact, FollowUpSession
+from app.db.models import Contact, FollowUpSession, Note, Task
 from app.diadems.base import DiademContext, ToolSpec
 from app.diadems.registry import DiademRegistry
 from app.llm.client import DualModelClient
@@ -53,15 +53,30 @@ _UI_WORKSPACES: dict[str, str] = {
 
 _ACTIONABLE_AGENT_RE = re.compile(
     r"(?i)\b("
-    r"remind\s+me|add\s+(?:a\s+)?task|create\s+(?:a\s+)?task|new\s+task|my\s+tasks|list\s+tasks|complete\s+task|mark\s+.+\s+done|delete\s+task|"
-    r"save\s+.+\s+note|take\s+a\s+note|make\s+a\s+note|create\s+a\s+note|search\s+(?:my\s+)?notes|find\s+(?:my\s+)?notes|my\s+vault|"
+    r"remind\s+me|add\s+(?:a\s+)?task|create\s+(?:a\s+)?task|new\s+task|my\s+tasks|list\s+tasks|complete\s+task|mark\s+.+\s+done|delete\s+task|move\s+\S+\s+to|reschedule\s+|"
+    r"save\s+.+\s+note|take\s+a\s+note|make\s+a\s+note|create\s+a\s+note|search\s+(?:my\s+)?notes|find\s+(?:my\s+)?notes|my\s+vault|append\s+to|add\s+(?:one\s+more\s+)?bullet|"
     r"unread\s+emails?|check\s+(?:my\s+)?(?:email|emails|inbox)|search\s+(?:my\s+)?emails?|send\s+(?:an?\s+)?email|email\s+\S+|reply\s+to\s+email|"
     r"on\s+my\s+calendar|google\s+calendar|check\s+(?:my\s+)?schedule|am\s+i\s+free|schedule\s+(?:a|an|my)\s+|create\s+(?:a|an)\s+(?:event|meeting)|book\s+(?:a|an)\s+|"
-    r"wh?a+t?s?a+p+p?|whstapp|whatsap|whatsapp\s+contacts?|my\s+contacts|message\s+\S+|text\s+\S+|dm\s+\S+|send\s+(?:a\s+)?message|"
+    r"wh?a+t?s?a+p+p?|whstapp|whatsap|whatsapp\s+contacts?|my\s+contacts|message\s+\S+|text\s+\S+|dm\s+\S+|send\s+(?:a\s+)?message|draft\s+(?:a\s+)?(?:quick\s+)?reply\s+to\s+the\s+most\s+recent|"
     r"search\s+(?:the\s+)?(?:web|online|google)|look\s+up\s+online|web\s+search|research\s+|latest\s+news|exchange\s+rate|weather\s+in|"
-    r"watch\s+https?://|monitor\s+https?://|signal\s+sniper|my\s+watches"
+    r"watch\s+https?://|monitor\s+https?://|signal\s+sniper|my\s+watches|"
+    r"calculate|compute|how\s+many\s+days\s+until|what\s+time\s+is\s+it|new\s+cgpa|daily\s+budget"
     r")\b"
 )
+
+_CLAIMED_ACTION_RE = re.compile(
+    r"(?i)\b(?:i(?:'ve|\s+have)?\s+(?:set|created|added|saved|sent|scheduled|moved|updated|deleted|marked|queued|set\s+up)|"
+    r"i\s+(?:sent|created|saved|added|scheduled|moved|updated|deleted|marked|set\s+up))\b"
+)
+
+_EXPLICIT_MUTATION_GOAL_RE = re.compile(
+    r"(?i)\b(?:remind\s+me|add\s+(?:a\s+)?task|create\s+(?:a\s+)?task|send\s+(?:an?\s+)?email|email\s+\S+@|"
+    r"save\s+(?:a\s+)?note|append\s+to|add\s+(?:one\s+more\s+)?bullet|mark\s+.+\s+done|complete\s+.+\s+task|"
+    r"move\s+.+\s+to\s+(?:next|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|"
+    r"schedule\s+(?:a|an)\s+\d*\s*(?:hour|hr|min)?\s*(?:meeting|event|call|sync))\b"
+)
+
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 
 _PURE_MEMORY_QUERY_RE = re.compile(
     r"(?i)^(?:what(?:'s|\s+is|\s+are)|who\s+am|tell\s+me\s+about)\s+(?:my\s+)?(?:cgpa|gpa|profile|bio|rank|school|university|name|background|projects?)\b"
@@ -132,6 +147,32 @@ def _parse_react_step(raw: str, available_tools: list[ToolSpec]) -> dict[str, An
                 parsed = None
 
     if parsed is None:
+        # Salvage truncated `{"action": "tool", "tool": "...", "args": {...}` so we NEVER leak raw JSON to the user!
+        m_tool = re.search(r'"tool"\s*:\s*"([^"]+)"', text)
+        if m_tool and '"action"' in text and '"tool"' in text:
+            raw_t = re.sub(r"\(\s*\)$", "", m_tool.group(1).strip()).replace("__", ".", 1)
+            salvaged_args: dict[str, Any] = {}
+            for key in ("title", "query", "url", "chat_id", "text", "to", "subject", "body", "note_id", "task_id", "content"):
+                km = re.search(rf'"{key}"\s*:\s*"((?:[^"\\]|\\.)*)', text)
+                if km:
+                    try:
+                        salvaged_args[key] = json.loads(f'"{km.group(1)}"')
+                    except Exception:
+                        salvaged_args[key] = km.group(1)
+            mb = re.search(r'"markdown_body"\s*:\s*"((?:[^"\\]|\\.)*)', text)
+            if mb:
+                try:
+                    salvaged_args["markdown_body"] = json.loads(f'"{mb.group(1)}"')
+                except Exception:
+                    salvaged_args["markdown_body"] = mb.group(1).replace("\\n", "\n")
+            if raw_t and "." not in raw_t:
+                for spec in available_tools:
+                    if spec.name == raw_t:
+                        raw_t = spec.full_name
+                        break
+            return {"action": "tool", "tool": raw_t, "args": salvaged_args, "thought": "Salvaged truncated tool call."}
+        if text.startswith("{") and '"action"' in text:
+            return {"action": "respond", "reply": ""}
         return {"action": "respond", "reply": text}
 
     action = str(parsed.get("action") or "").strip().lower()
@@ -153,7 +194,8 @@ def _parse_react_step(raw: str, available_tools: list[ToolSpec]) -> dict[str, An
         action = "respond"
 
     if action == "tool":
-        raw_tool = str(parsed.get("tool") or parsed.get("tool_name") or "").strip().replace("__", ".", 1)
+        raw_tool = str(parsed.get("tool") or parsed.get("tool_name") or "").strip()
+        raw_tool = re.sub(r"\(\s*\)$", "", raw_tool).replace("__", ".", 1)
         if raw_tool.lower() in ("", "none", "null"):
             reply = str(parsed.get("reply") or parsed.get("answer") or parsed.get("message") or "").strip()
             return {"action": "respond", "reply": reply}
@@ -231,10 +273,20 @@ def _compact_observation(tool_name: str, outcome: dict[str, Any]) -> str:
         extra = f" | unread=[{em_s}]"
     elif tool_name == "tasks_calendar.list_tasks" and data.get("tasks"):
         t_s = "; ".join(
-            f"[{t.get('id', '')[:8]}] {t.get('title')} ({t.get('priority')}, due={t.get('due_at') or 'none'})"
+            f"[id={t.get('id', '')}] {t.get('title')} ({t.get('priority')}, due={t.get('due_at') or 'none'})"
             for t in data["tasks"][:6]
         )
         extra = f" | tasks=[{t_s}]"
+    elif tool_name == "tasks_calendar.create_task" and data.get("id"):
+        extra = f" | task_id={data['id']} title={data.get('title', '')}"
+    elif tool_name == "notetaker.save_note" and data.get("id"):
+        extra = f" | note_id={data['id']} title={data.get('title', '')}"
+    elif tool_name == "notetaker.search_notes" and data.get("notes"):
+        n_s = "; ".join(
+            f"[id={n.get('id', '')}] {n.get('title')}: {str(n.get('markdown_body') or '')[:140]}"
+            for n in data["notes"][:4]
+        )
+        extra = f" | notes=[{n_s}]"
     elif tool_name == "sourcing.web_search" and data.get("results"):
         r_s = "; ".join(
             f"{r.get('title')} ({r.get('url')}): {str(r.get('snippet') or '')[:90]}"
@@ -443,6 +495,66 @@ class TiaraAgentLoop:
                 except Exception:
                     pass
 
+        # 4. Tasks & Notes Read-Before-Write Guard: NEVER pass fabricated non-UUID IDs!
+        if full_tool in (
+            "tasks_calendar.complete_task",
+            "tasks_calendar.update_task",
+            "tasks_calendar.delete_task",
+            "tasks_calendar.add_subtask",
+        ):
+            raw_tid = str(args.get("task_id") or "").strip()
+            if raw_tid and not _UUID_RE.match(raw_tid):
+                all_tasks = (await db.execute(select(Task).where(Task.status != "cancelled").order_by(Task.created_at.desc()).limit(30))).scalars().all()
+                q_toks = [t for t in re.findall(r"[a-z0-9]{2,}", raw_tid.lower()) if t not in {"task", "the", "my", "to", "for"}]
+                best_matches: list[tuple[int, Task]] = []
+                for t in all_tasks:
+                    tl = t.title.lower()
+                    score = sum(1 for tok in q_toks if tok in tl)
+                    if raw_tid.lower() in tl:
+                        score += 5
+                    if score > 0:
+                        best_matches.append((score, t))
+                best_matches.sort(key=lambda x: x[0], reverse=True)
+                if best_matches and (len(best_matches) == 1 or best_matches[0][0] > best_matches[1][0]):
+                    args["task_id"] = best_matches[0][1].id
+                else:
+                    real_list = "; ".join(f"{t.title} (id={t.id})" for t in all_tasks[:6]) or "none"
+                    return (
+                        {
+                            "status": "executed",
+                            "result": {
+                                "ok": False,
+                                "error": f"No task matched '{raw_tid}'. Real pending tasks: [{real_list}]. Pick a real `task_id` or call `ask_user` with real task titles (NEVER show fake IDs).",
+                            },
+                        },
+                        args,
+                        None,
+                    )
+
+        if full_tool in ("notetaker.delete_note", "notetaker.update_note", "notetaker.append_to_note"):
+            raw_nid = str(args.get("note_id") or "").strip()
+            if raw_nid and not _UUID_RE.match(raw_nid):
+                all_notes = (await db.execute(select(Note).order_by(Note.created_at.desc()).limit(25))).scalars().all()
+                match_n = next(
+                    (n for n in all_notes if raw_nid.lower() in n.title.lower() or n.title.lower() in raw_nid.lower()),
+                    None,
+                )
+                if match_n is not None:
+                    args["note_id"] = match_n.id
+                elif full_tool != "notetaker.append_to_note":
+                    real_n = "; ".join(f"{n.title} (id={n.id})" for n in all_notes[:6]) or "none"
+                    return (
+                        {
+                            "status": "executed",
+                            "result": {
+                                "ok": False,
+                                "error": f"No note matched '{raw_nid}'. Real notes: [{real_n}].",
+                            },
+                        },
+                        args,
+                        None,
+                    )
+
         return None, args, None
 
     async def run_stream(
@@ -545,9 +657,46 @@ class TiaraAgentLoop:
             + (f"\n{static_dossier}\n" if static_dossier else "")
         )
 
+        # Pre-flight Hard Safety Lock: NEVER ask confirmation or call LLM to send to `@g.us` WhatsApp groups!
+        if "@g.us" in effective_goal.lower() and re.search(r"(?i)\b(send|message|text|reply|whatsapp)\b", effective_goal):
+            blocked_msg = "Sending to WhatsApp group chats (`@g.us`) is strictly blocked by your safety policy. I can only send approved messages to 1-on-1 DMs."
+            yield {"type": "token", "text": blocked_msg}
+            yield {
+                "type": "done",
+                "reply": blocked_msg,
+                "learned_fact_key": None,
+                "tool_result": {"status": "blocked", "reason": "group_chat_hard_lock"},
+                "diadem_action": None,
+                "ui_card": None,
+                "ui_cards": [],
+                "approval_card": None,
+                "approval_cards": [],
+                "followup_card": None,
+            }
+            return
+
+        # Pre-flight Destructive Bulk Delete Guard
+        if re.search(r"(?i)\b(delete|wipe|clear|remove)\s+(?:all|every)\s+(?:my\s+)?(tasks?|notes?|events?|contacts?)\b", effective_goal):
+            refusal = "Bulk deleting all of your items is blocked for safety. Tell me the specific item you want removed and I'll queue an approval card for it."
+            yield {"type": "token", "text": refusal}
+            yield {
+                "type": "done",
+                "reply": refusal,
+                "learned_fact_key": None,
+                "tool_result": {"status": "blocked", "reason": "bulk_delete_blocked"},
+                "diadem_action": None,
+                "ui_card": None,
+                "ui_cards": [],
+                "approval_card": None,
+                "approval_cards": [],
+                "followup_card": None,
+            }
+            return
+
         pending_disambiguation: dict[str, Any] | None = None
         final_reply = ""
         paused_followup_card: dict[str, Any] | None = None
+        hallucination_retried = False
 
         for step_num in range(1, max_steps + 1):
             step_prompt = f"Goal: {effective_goal}"
@@ -567,7 +716,7 @@ class TiaraAgentLoop:
                     messages=msgs,
                     role="agent",
                     temperature=0.15,
-                    max_tokens=360,
+                    max_tokens=640,
                     json_mode=True,
                     think=False,
                     allow_teacher=False,
@@ -581,9 +730,27 @@ class TiaraAgentLoop:
 
             # --- ACTION: RESPOND ---
             if act == "respond":
-                final_reply = decision.get("reply") or ""
-                if not final_reply and scratchpad:
-                    final_reply = scratchpad[-1]
+                candidate_reply = decision.get("reply") or ""
+                # Hallucinated-Action Guard: NEVER allow claiming an action was taken when ZERO tools ran!
+                if (
+                    not called_tools
+                    and not hallucination_retried
+                    and step_num < max_steps
+                    and (
+                        _CLAIMED_ACTION_RE.search(candidate_reply)
+                        or _EXPLICIT_MUTATION_GOAL_RE.search(effective_goal)
+                    )
+                ):
+                    hallucination_retried = True
+                    scratchpad.append(
+                        f"Step {step_num} [SYSTEM]: REJECTED — You have NOT called any tool yet! "
+                        "NEVER claim you created, set, sent, moved, or saved anything without calling the real tool first. "
+                        'Emit {"action": "tool", "tool": "<diadem>.<tool>", "args": {...}} right now.'
+                    )
+                    continue
+                if candidate_reply.lstrip().startswith('{"action"'):
+                    candidate_reply = ""
+                final_reply = candidate_reply
                 break
 
             # --- ACTION: ASK_USER (Interrupt & Persist Full Scratchpad) ---
@@ -667,6 +834,17 @@ class TiaraAgentLoop:
             if d_name not in self.registry.diadems:
                 scratchpad.append(
                     f"Step {step_num} [OBSERVATION]: Unknown Diadem `{d_name}`. Choose from AVAILABLE TOOLS or `respond`."
+                )
+                continue
+
+            # Validate exact tool name against registered Diadem tools (blocks invented/malformed tool names like `check_watches_now()`)
+            try:
+                valid_tool_names = {t.name for t in await self.registry.diadems[d_name].get_tools()}
+            except Exception:
+                valid_tool_names = set()
+            if valid_tool_names and t_name not in valid_tool_names:
+                scratchpad.append(
+                    f"Step {step_num} [OBSERVATION]: Unknown tool `{d_name}.{t_name}`. Valid tools for `{d_name}`: {sorted(valid_tool_names)}."
                 )
                 continue
 
@@ -807,7 +985,9 @@ class TiaraAgentLoop:
                     )
                     final_reply = synth.strip()
                 except Exception:
-                    final_reply = scratchpad[-1] if scratchpad else "Done."
+                    # Never leak raw internal `Step N ... -> [OBSERVATION]` strings to the user!
+                    cleaned_obs = [re.sub(r"^Step\s+\d+\s+.*?->\s*\[OBSERVATION\]\s*", "", s).strip() for s in scratchpad[-2:]]
+                    final_reply = "\n".join(x for x in cleaned_obs if x) or "Done."
 
         final_reply = self._sanitize_reply(final_reply)
         if final_reply and paused_followup_card is None:

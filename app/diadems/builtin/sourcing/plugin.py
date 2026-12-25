@@ -53,6 +53,30 @@ def _ddg_search_sync(query: str, max_results: int = 5) -> list[dict[str, str]]:
         except Exception:
             pass
 
+    # 1b. Real-time Weather (100% free, zero API key via wttr.in)
+    if re.search(r"\b(weather|temperature|forecast|rain|raining)\b", q_low):
+        m_city = re.search(r"(?i)\b(?:weather|temperature|forecast)\s+(?:in|for|at)\s+([a-z\s,]{2,40}?)(?:\s+(?:right\s+now|today|now))?[?.!]*$", query.strip())
+        city = (m_city.group(1).strip().strip(",.") if m_city else "Minna,Nigeria")
+        try:
+            r_wx = httpx.get(f"https://wttr.in/{quote_plus(city)}?format=j1", timeout=8.0, headers={"User-Agent": "ProjectTiara/1.0"})
+            if r_wx.status_code == 200:
+                wx = r_wx.json()
+                cur = (wx.get("current_condition") or [{}])[0]
+                temp_c = cur.get("temp_C", "?")
+                feels_c = cur.get("FeelsLikeC", "?")
+                hum = cur.get("humidity", "?")
+                desc = ((cur.get("weatherDesc") or [{}])[0]).get("value", "")
+                wind = cur.get("windspeedKmph", "?")
+                results.append(
+                    {
+                        "title": f"Live Weather in {city}",
+                        "url": f"https://wttr.in/{quote_plus(city)}",
+                        "snippet": f"Current conditions in {city}: {temp_c}°C (feels like {feels_c}°C), {desc}, humidity {hum}%, wind {wind} km/h.",
+                    }
+                )
+        except Exception:
+            pass
+
     # 2. Google News RSS (en-US, never region-hijacked to Swedish on eu-north-1!)
     try:
         rss_url = f"https://news.google.com/rss/search?q={quote_plus(query)}&hl=en-US&gl=US&ceid=US:en"

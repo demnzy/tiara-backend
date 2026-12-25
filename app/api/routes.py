@@ -19,7 +19,7 @@ from app.auth.security import (
     verify_waha_hmac,
 )
 from app.config import Settings, get_settings
-from app.db.models import AgentPlan, ApprovalItem, Contact, DPOFeedbackPair, Episode, Fact, FollowUpSession, MessageLog, Note, Task
+from app.db.models import AgentPlan, ApprovalItem, Contact, DPOFeedbackPair, Episode, Fact, FollowUpSession, MessageLog, Note, SignalWatch, Task
 from app.db.session import get_db
 
 router = APIRouter(prefix="/v1")
@@ -502,6 +502,55 @@ async def create_note(
         ctx=orch._make_ctx(db),
         is_owner_initiated=True,
     )
+
+
+@router.delete("/notes/{note_id}")
+async def delete_note_endpoint(
+    note_id: str,
+    request: Request,
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    row = (await db.execute(select(Note).where(Note.id == note_id))).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Note {note_id!r} not found.")
+    await request.app.state.memory.hippo.remove_source(db, f"note:{row.id}")
+    await db.delete(row)
+    await db.commit()
+    return {"deleted": True, "id": note_id}
+
+
+@router.get("/watches")
+async def list_watches_endpoint(
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    rows = (await db.execute(select(SignalWatch).where(SignalWatch.active.is_(True)).order_by(SignalWatch.created_at.desc()))).scalars().all()
+    return [
+        {
+            "id": w.id,
+            "name": w.name,
+            "target": w.target,
+            "mode": w.mode,
+            "watch_for": w.watch_for,
+            "last_checked_at": w.last_checked_at.isoformat() if w.last_checked_at else None,
+        }
+        for w in rows
+    ]
+
+
+@router.delete("/watches/{watch_id}")
+async def delete_watch_endpoint(
+    watch_id: str,
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    row = (await db.execute(select(SignalWatch).where(SignalWatch.id == watch_id))).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Watch {watch_id!r} not found.")
+    row.active = False
+    await db.commit()
+    return {"deleted": True, "id": watch_id}
 
 
 @router.get("/memory/facts")

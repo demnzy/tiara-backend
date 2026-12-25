@@ -77,13 +77,14 @@ def _extract_body_and_attachments(msg: py_email.message.Message) -> tuple[str, l
 def _parse_email_summary(msg_id: bytes, raw_bytes: bytes, snippet_len: int = 240) -> dict[str, Any]:
     msg = py_email.message_from_bytes(raw_bytes)
     body, attachments = _extract_body_and_attachments(msg)
+    clean_body = re.sub(r"https?://\S{45,}", "[link]", body)
     return {
         "id": msg_id.decode("utf-8", errors="replace"),
         "from": _decode_mime_header(msg.get("From")),
         "subject": _decode_mime_header(msg.get("Subject")) or "(No subject)",
         "date": str(msg.get("Date") or "").strip(),
         "message_id": str(msg.get("Message-ID") or "").strip(),
-        "snippet": " ".join(body.split())[:snippet_len],
+        "snippet": " ".join(clean_body.split())[:snippet_len],
         "attachments": attachments,
     }
 
