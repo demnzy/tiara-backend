@@ -92,7 +92,7 @@ def _parse_email_summary(msg_id: bytes, raw_bytes: bytes, snippet_len: int = 240
 def _fetch_emails_sync(
     host: str, port: int, user: str, password: str, criteria: str = "UNSEEN", limit: int = 10
 ) -> list[dict[str, Any]]:
-    with imaplib.IMAP4_SSL(host, port) as mail:
+    with imaplib.IMAP4_SSL(host, port, timeout=15) as mail:
         mail.login(user, password)
         mail.select("INBOX")
         _, data = mail.search(None, criteria)
@@ -107,7 +107,7 @@ def _fetch_emails_sync(
 
 
 def _read_email_sync(host: str, port: int, user: str, password: str, email_id: str) -> dict[str, Any]:
-    with imaplib.IMAP4_SSL(host, port) as mail:
+    with imaplib.IMAP4_SSL(host, port, timeout=15) as mail:
         mail.login(user, password)
         mail.select("INBOX")
         _, msg_data = mail.fetch(email_id.encode("utf-8"), "(BODY.PEEK[])")
@@ -129,7 +129,7 @@ def _read_email_sync(host: str, port: int, user: str, password: str, email_id: s
 
 
 def _mark_read_sync(host: str, port: int, user: str, password: str, email_id: str) -> None:
-    with imaplib.IMAP4_SSL(host, port) as mail:
+    with imaplib.IMAP4_SSL(host, port, timeout=15) as mail:
         mail.login(user, password)
         mail.select("INBOX")
         mail.store(email_id.encode("utf-8"), "+FLAGS", "\\Seen")

@@ -85,8 +85,9 @@ _CLAIMED_ACTION_RE = re.compile(
 )
 
 _EXPLICIT_MUTATION_GOAL_RE = re.compile(
-    r"(?i)\b(?:remind\s+me|add\s+(?:a\s+)?task|create\s+(?:a\s+)?task|send\s+(?:an?\s+)?email|email\s+\S+@|"
-    r"save\s+(?:a\s+)?note|append\s+to|add\s+(?:one\s+more\s+)?bullet|mark\s+.+\s+done|complete\s+.+\s+task|"
+    r"(?i)\b(?:remind\s+me|add\s+(?:a\s+)?(?:(?:high|medium|low)(?:\s+priority)?\s+)?task|create\s+(?:a\s+)?task|"
+    r"send\s+(?:an?\s+)?email|email\s+\S+@|save\s+(?:a\s+)?note|save\s+.+\s+as\s+a\s+note|save\s+.+\s+to\s+(?:my\s+)?vault|"
+    r"append\s+to|add\s+(?:one\s+more\s+)?bullet|update\s+.+\s+note|mark\s+.+\s+done|complete\s+.+\s+task|"
     r"move\s+.+\s+to\s+(?:next|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|"
     r"schedule\s+(?:a|an)\s+\d*\s*(?:hour|hr|min)?\s*(?:meeting|event|call|sync))\b"
 )
@@ -1094,6 +1095,12 @@ class TiaraAgentLoop:
                     continue
                 if candidate_reply.lstrip().startswith('{"action"'):
                     candidate_reply = ""
+                if not candidate_reply.strip() and step_num < max_steps:
+                    scratchpad.append(
+                        f"Step {step_num} [SYSTEM]: Previous JSON response was empty or truncated. "
+                        'Emit a compact valid JSON object (`{"action": "tool", ...}` or `{"action": "respond", "reply": "..."}`).'
+                    )
+                    continue
                 # Auto-promote unanswered-question `respond` into an active `FollowUpSession` so 1-word replies (e.g. "pamify")
                 # ALWAYS resume this exact ReAct scratchpad with all tools instead of dropping into tool-less chat!
                 looks_like_question = bool(
@@ -1477,12 +1484,18 @@ class TiaraAgentLoop:
                 final_reply = f"Queued {len(collected_approval_cards)} action(s) for your approval ({codes}). Review below and tap **Approve** to execute."
             else:
                 # Synthesize one concise final reply from scratchpad observations
+                zero_tools_lock = (
+                    " CRITICAL: ZERO tools were executed — NEVER claim you saved, created, sent, scheduled, moved, or updated anything. "
+                    "Be honest that the action was not executed yet and ask if Tobi wants to retry."
+                    if not called_tools
+                    else ""
+                )
                 try:
                     synth = await self.llm.chat(
                         messages=[
                             {
                                 "role": "system",
-                                "content": f"You are Tiara, {self.settings.owner_name}'s Chief of Staff. Summarize what you did and observed concisely in English. Address {self.settings.owner_name} as 'you'.",
+                                "content": f"You are Tiara, {self.settings.owner_name}'s Chief of Staff. Summarize what you did and observed concisely in English. Address {self.settings.owner_name} as 'you'.{zero_tools_lock}",
                             },
                             {
                                 "role": "user",
@@ -1491,7 +1504,7 @@ class TiaraAgentLoop:
                         ],
                         role="agent",
                         temperature=0.2,
-                        max_tokens=240,
+                        max_tokens=380,
                         think=False,
                     )
                     final_reply = synth.strip()

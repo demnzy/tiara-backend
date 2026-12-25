@@ -86,6 +86,10 @@ class LocalEmbedder:
             return [float(x) for x in vec]
         return self._hash_embed(text)
 
+    async def embed_one(self, text: str) -> list[float]:
+        """Async wrapper around `embed` used by semantic topic-pivot & duplicate-question guards."""
+        return self.embed(text)
+
     def _hash_embed(self, text: str) -> list[float]:
         """Deterministic 384-dim bag-of-tokens + char-trigrams fallback (zero external downloads)."""
         vec = [0.0] * self.dim

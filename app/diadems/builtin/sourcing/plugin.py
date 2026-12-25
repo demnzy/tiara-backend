@@ -50,15 +50,16 @@ def _ddg_search_sync(query: str, max_results: int = 5) -> list[dict[str, str]]:
                             ),
                         }
                     )
+                    return results[:max_results]
         except Exception:
             pass
 
-    # 1b. Real-time Weather (100% free, zero API key via wttr.in)
+    # 1b. Real-time Weather (100% free, zero API key: wttr.in primary + Open-Meteo fallback)
     if re.search(r"\b(weather|temperature|forecast|rain|raining)\b", q_low):
         m_city = re.search(r"(?i)\b(?:weather|temperature|forecast)\s+(?:in|for|at)\s+([a-z\s,]{2,40}?)(?:\s+(?:right\s+now|today|now))?[?.!]*$", query.strip())
         city = (m_city.group(1).strip().strip(",.") if m_city else "Minna,Nigeria")
         try:
-            r_wx = httpx.get(f"https://wttr.in/{quote_plus(city)}?format=j1", timeout=8.0, headers={"User-Agent": "ProjectTiara/1.0"})
+            r_wx = httpx.get(f"https://wttr.in/{quote_plus(city)}?format=j1", timeout=6.0, headers={"User-Agent": "ProjectTiara/1.0"})
             if r_wx.status_code == 200:
                 wx = r_wx.json()
                 cur = (wx.get("current_condition") or [{}])[0]
@@ -74,6 +75,41 @@ def _ddg_search_sync(query: str, max_results: int = 5) -> list[dict[str, str]]:
                         "snippet": f"Current conditions in {city}: {temp_c}°C (feels like {feels_c}°C), {desc}, humidity {hum}%, wind {wind} km/h.",
                     }
                 )
+                return results[:max_results]
+        except Exception:
+            pass
+        # Open-Meteo zero-key fallback (resilient on AWS EC2 IPs where wttr.in rate-limits)
+        try:
+            geo_q = city.split(",")[0].strip() or "Minna"
+            r_geo = httpx.get(
+                "https://geocoding-api.open-meteo.com/v1/search",
+                params={"name": geo_q, "count": 1, "language": "en", "format": "json"},
+                timeout=6.0,
+            )
+            if r_geo.status_code == 200:
+                places = r_geo.json().get("results") or []
+                if places:
+                    p0 = places[0]
+                    lat, lon = p0.get("latitude"), p0.get("longitude")
+                    r_om = httpx.get(
+                        "https://api.open-meteo.com/v1/forecast",
+                        params={"latitude": lat, "longitude": lon, "current": "temperature_2m,relative_humidity_2m,wind_speed_10m"},
+                        timeout=6.0,
+                    )
+                    if r_om.status_code == 200:
+                        cur = r_om.json().get("current") or {}
+                        place_lbl = f"{p0.get('name', city)}, {p0.get('country', '')}".strip(", ")
+                        results.append(
+                            {
+                                "title": f"Live Weather in {place_lbl}",
+                                "url": "https://open-meteo.com/",
+                                "snippet": (
+                                    f"Current conditions in {place_lbl}: {cur.get('temperature_2m', '?')}°C, "
+                                    f"humidity {cur.get('relative_humidity_2m', '?')}%, wind {cur.get('wind_speed_10m', '?')} km/h."
+                                ),
+                            }
+                        )
+                        return results[:max_results]
         except Exception:
             pass
 

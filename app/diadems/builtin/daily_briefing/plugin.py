@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
+import re
 from typing import Any
 
 from sqlalchemy import select
@@ -53,29 +55,32 @@ class DailyBriefingDiadem(BaseDiadem):
             )
         ).scalars().all()
 
-        # Optional live Google Calendar events (gracefully skipped if OAuth not connected)
-        cal_events: list[dict[str, Any]] = []
-        try:
-            from app.diadems.builtin.google_calendar.plugin import GoogleCalendarDiadem
+        # Fetch live Google Calendar & unread Emails concurrently (gracefully skipped if unconnected)
+        async def _fetch_gcal() -> list[dict[str, Any]]:
+            try:
+                from app.diadems.builtin.google_calendar.plugin import GoogleCalendarDiadem
 
-            gcal = GoogleCalendarDiadem()
-            g_res = await gcal.execute_tool("list_events", {"days_ahead": 1, "max_results": 6}, ctx)
-            if g_res.ok and isinstance(g_res.data, dict):
-                cal_events = list(g_res.data.get("events") or [])
-        except Exception:
-            pass
+                gcal = GoogleCalendarDiadem()
+                g_res = await gcal.execute_tool("list_events", {"days_ahead": 1, "max_results": 6}, ctx)
+                if g_res.ok and isinstance(g_res.data, dict):
+                    return list(g_res.data.get("events") or [])
+            except Exception:
+                pass
+            return []
 
-        # Optional live Email unread snapshot (gracefully skipped if IMAP not configured)
-        unread_emails: list[dict[str, Any]] = []
-        try:
-            from app.diadems.builtin.email.plugin import EmailDiadem
+        async def _fetch_email() -> list[dict[str, Any]]:
+            try:
+                from app.diadems.builtin.email.plugin import EmailDiadem
 
-            mail_d = EmailDiadem()
-            m_res = await mail_d.execute_tool("list_unread", {"limit": 5}, ctx)
-            if m_res.ok and isinstance(m_res.data, dict):
-                unread_emails = list(m_res.data.get("emails") or [])
-        except Exception:
-            pass
+                mail_d = EmailDiadem()
+                m_res = await mail_d.execute_tool("list_unread", {"limit": 5}, ctx)
+                if m_res.ok and isinstance(m_res.data, dict):
+                    return list(m_res.data.get("emails") or [])
+            except Exception:
+                pass
+            return []
+
+        cal_events, unread_emails = await asyncio.gather(_fetch_gcal(), _fetch_email())
 
         overdue_tasks: list[Task] = []
         today_tasks: list[Task] = []
@@ -93,7 +98,8 @@ class DailyBriefingDiadem(BaseDiadem):
                     upcoming_tasks.append(t)
 
         today_str = now_wat.strftime("%a %b %d, %Y")
-        sections: list[str] = [f"## Good morning {ctx.settings.owner_name} — Tiara Briefing ({today_str})"]
+        greeting = "Good morning" if now_wat.hour < 12 else ("Good afternoon" if now_wat.hour < 17 else "Good evening")
+        sections: list[str] = [f"## {greeting} {ctx.settings.owner_name} — Tiara Briefing ({today_str})"]
 
         if cal_events:
             cal_lines = [f"- **{e['summary']}** — {e.get('start_display') or e.get('start', '')}" for e in cal_events[:6]]
@@ -117,9 +123,34 @@ class DailyBriefingDiadem(BaseDiadem):
             e_lines = [f"- **{e['subject']}** — *{e['from']}*" for e in unread_emails[:4]]
             sections.append(f"### Unread Emails ({len(unread_emails)})\n" + "\n".join(e_lines))
 
-        if wa_rows:
-            wa_lines = [f"- **{m.sender}**: \"{' '.join(m.content.split())[:100]}\"" for m in wa_rows[:4]]
-            sections.append(f"### Recent WhatsApp Activity ({len(wa_rows)})\n" + "\n".join(wa_lines))
+        # Filter out WhatsApp status broadcasts/newsletters and resolve raw @lid/@c.us JIDs to real names
+        clean_wa = [
+            m
+            for m in wa_rows
+            if not str(m.sender or "").endswith(("@broadcast", "@newsletter")) and str(m.sender or "") != "status@broadcast"
+        ]
+        if clean_wa:
+            name_map: dict[str, str] = {}
+            try:
+                from app.diadems.builtin.waha_whatsapp.plugin import WAHAWhatsAppDiadem
+
+                waha = WAHAWhatsAppDiadem()
+                name_map = await waha._build_jid_name_map(ctx)
+            except Exception:
+                name_map = {}
+            wa_lines: list[str] = []
+            for m in clean_wa[:4]:
+                raw_s = str(m.sender or "").strip()
+                disp = name_map.get(raw_s) or name_map.get(raw_s.split("@", 1)[0])
+                if not disp:
+                    if raw_s.endswith("@lid"):
+                        disp = "WhatsApp DM"
+                    elif raw_s.endswith("@c.us") and raw_s.split("@", 1)[0].isdigit():
+                        disp = f"+{raw_s.split('@', 1)[0]}"
+                    else:
+                        disp = re.sub(r"@(?:lid|c\.us|g\.us)$", "", raw_s) or "Contact"
+                wa_lines.append(f"- **{disp}**: \"{' '.join(m.content.split())[:100]}\"")
+            sections.append(f"### Recent WhatsApp Activity ({len(clean_wa)})\n" + "\n".join(wa_lines))
 
         if approvals:
             a_lines = [f"- **`{a.short_code}`** {a.diadem_name}.{a.tool_name} ({a.risk_tier}): {a.draft_text[:80]}" for a in approvals[:5]]
