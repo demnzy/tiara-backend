@@ -803,6 +803,7 @@ class TiaraOrchestrator:
             surface_context=surface_context,
             is_quoted_or_draft=is_quoted_or_draft,
         )
+        semantic_sync_hit = False
         if (
             slash_diadem is None
             and not is_quoted_or_draft
@@ -812,6 +813,8 @@ class TiaraOrchestrator:
             sem_diadem = await self.registry.infer_diadem_semantically(cleaned, self.memory.embedder)
             if sem_diadem:
                 slash_diadem, slash_body = sem_diadem, cleaned
+            else:
+                semantic_sync_hit = await self.registry.should_route_to_agent_semantically(cleaned, self.memory.embedder)
 
         ctx = self._make_ctx(db)
 
@@ -886,25 +889,11 @@ class TiaraOrchestrator:
             await db.commit()
             return {"reply": reply, "learned_fact_key": None, "tool_result": outcome, "ui_card": ui_card}
 
-        if slash_diadem and slash_diadem in self.registry.diadems:
-            mem_block = await self.memory.build_context_block(db, query=slash_body or slash_diadem)
-            scoped_res = await self._execute_scoped_diadem_with_llm(
-                db=db,
-                scoped_diadem=slash_diadem,
-                user_prompt=slash_body or f"Help me with {slash_diadem}.",
-                mem_block=mem_block,
-                ctx=ctx,
-                history=history,
-            )
-            if scoped_res is not None:
-                db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=scoped_res["reply"]))
-                await db.commit()
-                return scoped_res
-
         if (
             slash_diadem == "tasks_calendar"
+            and not surface_context
             and not multi_domain_sync
-            and not re.search(r"\b(subtasks?|break\s+down|search|find|sync|google\s+calendar|recurring|every\s+(?:day|week|month)|list\s+all|show\s+all|check\s+priorities|chek|check|meeting|event|tmrw|tomorrow'?s\s+tasks|for\s+tmrw|delete\s+all)\b", slash_body or "", re.IGNORECASE)
+            and not re.search(r"\b(subtasks?|break\s+down|search|find|sync|google\s+calendar|recurring|every\s+(?:day|week|month)|list\s+all|show\s+all|check\s+priorities|chek|check|meeting|event|tmrw|tomorrow'?s\s+tasks|for\s+tmrw|delete\s+all|extract|deadlines?|commitments?)\b", slash_body or "", re.IGNORECASE)
         ):
             tool_result, reply = await self._handle_task_workspace_command(db, slash_body, ctx)
             db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=reply))
@@ -921,7 +910,16 @@ class TiaraOrchestrator:
                 },
             }
 
-        if slash_diadem == "notetaker" and slash_body:
+        if (
+            slash_diadem == "notetaker"
+            and explicit_slash == "notetaker"
+            and not multi_domain_sync
+            and not surface_context
+            and slash_body
+            and ":" in slash_body
+            and not re.search(r"https?://|\b\d{1,2}:\d{2}\b", slash_body)
+            and not re.match(r"(?i)^(search|find|list|show|update|edit|append|add|delete|summarize|ingest|save\s+a\s+note|take\s+a\s+note|make\s+a\s+note|create\s+a\s+note)\b", slash_body)
+        ):
             parts = slash_body.split(":", 1)
             title = parts[0].strip() if len(parts) == 2 else slash_body[:60]
             body = parts[1].strip() if len(parts) == 2 else slash_body
@@ -986,27 +984,51 @@ class TiaraOrchestrator:
             except (LookupError, ValueError) as exc:
                 return {"reply": str(exc), "tool_result": None}
 
-        # 2. Multi-Step ReAct Agent Loop v2 for actionable cross-Diadem requests (skip explicit memory-teach statements)
+        # 2. Scoped single-pass Diadem execution (preserves sync /v1/chat single-turn contracts),
+        #    else Multi-Step ReAct Agent Loop v2 (handles multi-turn, multi-domain, semantic, and surface_context).
         tool_result: dict[str, Any] | None = None
         learned_fact_key: str | None = None
         acted_diadem: str | None = None
 
         if (
+            slash_diadem
+            and slash_diadem in self.registry.diadems
+            and not surface_context
+            and not multi_domain_sync
+            and not history
+        ):
+            mem_block = await self.memory.build_context_block(db, query=slash_body or slash_diadem)
+            scoped_res = await self._execute_scoped_diadem_with_llm(
+                db=db,
+                scoped_diadem=slash_diadem,
+                user_prompt=slash_body or f"Help me with {slash_diadem}.",
+                mem_block=mem_block,
+                ctx=ctx,
+                history=history,
+            )
+            if scoped_res is not None:
+                db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=scoped_res["reply"]))
+                await db.commit()
+                return scoped_res
+
+        if (
             not _EXPLICIT_TEACH_RE.match(cleaned)
             and should_use_agent_loop(
                 cleaned,
-                scoped_diadem=explicit_slash,
+                scoped_diadem=slash_diadem,
                 surface_context=surface_context,
                 is_quoted_or_draft=is_quoted_or_draft,
                 history=history,
+                semantic_match=semantic_sync_hit,
             )
         ):
             agent_res = await self.agent_loop.run(
                 db=db,
-                user_goal=cleaned,
+                user_goal=slash_body if explicit_slash else cleaned,
                 ctx=ctx,
                 history=history,
                 scoped_diadem=explicit_slash,
+                surface_context=surface_context,
             )
             db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=agent_res["reply"]))
             await db.commit()
@@ -1629,6 +1651,7 @@ class TiaraOrchestrator:
             surface_context=surface_context,
             is_quoted_or_draft=is_quoted_or_draft,
         )
+        semantic_agent_hit = False
         if (
             scoped_diadem is None
             and not is_quoted_or_draft
@@ -1638,6 +1661,8 @@ class TiaraOrchestrator:
             sem_diadem = await self.registry.infer_diadem_semantically(cleaned, self.memory.embedder)
             if sem_diadem:
                 scoped_diadem, extracted_prompt = sem_diadem, cleaned
+            else:
+                semantic_agent_hit = await self.registry.should_route_to_agent_semantically(cleaned, self.memory.embedder)
         user_prompt = extracted_prompt or (f"Help me with {scoped_diadem}." if scoped_diadem else cleaned)
 
         # Emit immediate status frame so reverse proxies & clients know SSE is alive
@@ -1678,9 +1703,13 @@ class TiaraOrchestrator:
                     user_goal=active_fu_session.goal,
                     ctx=ctx,
                     history=history,
+                    surface_context=surface_context,
                     resume_session=active_fu_session,
                     user_answer=ans_clean,
                 ):
+                    if ev.get("type") == "heartbeat":
+                        yield ": keepalive\n\n"
+                        continue
                     if ev.get("type") == "done":
                         final_payload = {k: v for k, v in ev.items() if k != "type"}
                         db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=final_payload["reply"]))
@@ -1896,9 +1925,10 @@ class TiaraOrchestrator:
 
         if (
             scoped_diadem == "tasks_calendar"
+            and not surface_context
             and not multi_domain
             and user_prompt
-            and not re.search(r"\b(subtasks?|break\s+down|search|find|sync|google\s+calendar|recurring|every\s+(?:day|week|month)|list\s+all|show\s+all|check\s+priorities|chek|check|meeting|event|tmrw|tomorrow'?s\s+tasks|for\s+tmrw|delete\s+all)\b", user_prompt, re.IGNORECASE)
+            and not re.search(r"\b(subtasks?|break\s+down|search|find|sync|google\s+calendar|recurring|every\s+(?:day|week|month)|list\s+all|show\s+all|check\s+priorities|chek|check|meeting|event|tmrw|tomorrow'?s\s+tasks|for\s+tmrw|delete\s+all|extract|deadlines?|commitments?)\b", user_prompt, re.IGNORECASE)
         ):
             outcome, reply = await self._handle_task_workspace_command(db, user_prompt, ctx)
             entity = (outcome.get("result") or {}).get("data") if isinstance(outcome.get("result"), dict) else {}
@@ -1936,6 +1966,7 @@ class TiaraOrchestrator:
                 surface_context=surface_context,
                 is_quoted_or_draft=is_quoted_or_draft,
                 history=history,
+                semantic_match=semantic_agent_hit,
             )
         ):
             async for ev in self.agent_loop.run_stream(
@@ -1944,7 +1975,11 @@ class TiaraOrchestrator:
                 ctx=ctx,
                 history=history,
                 scoped_diadem=explicit_only,
+                surface_context=surface_context,
             ):
+                if ev.get("type") == "heartbeat":
+                    yield ": keepalive\n\n"
+                    continue
                 if ev.get("type") == "done":
                     done_reply = ev.get("reply", "")
                     db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=done_reply))
@@ -2423,8 +2458,42 @@ class TiaraOrchestrator:
                 "approval_card": None,
             }
 
-        # 2. Email path
+        # 2. Email path (resolve Contact email first; open stateful FollowUpSession if missing!)
         if ch == "email":
+            if "@" not in recipient:
+                rows = (await db.execute(select(Contact).where(Contact.email.is_not(None)))).scalars().all()
+                hit = next((c for c in rows if recipient.lower() in (c.name or "").lower()), None)
+                if hit and hit.email:
+                    recipient = hit.email
+            if "@" not in recipient:
+                await self._park_open_followup_sessions(db, status="parked")
+                q = f"What is **{recipient}**'s email address?"
+                sess = FollowUpSession(
+                    goal=raw_text,
+                    qa_pairs_json=[{"meta": {"recipient": recipient, "message": msg_text}}],
+                    asked_questions_json=[q],
+                    deliverable_kind="email_need_address",
+                    status="awaiting_answer",
+                )
+                db.add(sess)
+                await db.commit()
+                await db.refresh(sess)
+                return {
+                    "reply": q,
+                    "learned_fact_key": None,
+                    "followup_card": {
+                        "session_id": sess.id,
+                        "question": q,
+                        "options": [],
+                        "focus_dimension": "Recipient Email",
+                        "gaps_remaining": 1,
+                        "ready_for_plan": False,
+                        "round": 1,
+                        "proactive": True,
+                    },
+                    "ui_card": None,
+                    "approval_card": None,
+                }
             mem_block = await self.memory.build_context_block(db, query=raw_text)
             em_res = await self._execute_scoped_diadem_with_llm(
                 db=db,
@@ -2466,8 +2535,12 @@ class TiaraOrchestrator:
             await self._park_open_followup_sessions(db, status="parked")
             opts: list[str] = []
             for i, cand in enumerate(top_candidates[:5]):
-                jid_short = str(cand["chat_id"]).split("@", 1)[0]
-                label = f"{cand['name']} ({jid_short})" if cand["name"] != jid_short else jid_short
+                cid_str = str(cand["chat_id"])
+                jid_short = cid_str.split("@", 1)[0]
+                if cid_str.endswith("@lid") and cand["name"] != jid_short:
+                    label = str(cand["name"])
+                else:
+                    label = f"{cand['name']} ({jid_short})" if cand["name"] != jid_short else jid_short
                 if i == 0 and float(cand.get("score") or 0) >= 0.55:
                     label = f"(Recommended) {label}"
                 opts.append(label)
@@ -2678,6 +2751,16 @@ class TiaraOrchestrator:
                     chat_id=str(meta.get("chat_id") or ""),
                     message_text=answer_clean,
                     original_prompt=session.goal,
+                )
+
+            if session.deliverable_kind == "email_need_address":
+                return await self._handle_message_dispatch(
+                    db=db,
+                    raw_text=session.goal,
+                    ctx=ctx,
+                    override_recipient=answer_clean,
+                    override_message=str(meta.get("message") or ""),
+                    channel_hint="email",
                 )
 
         if session is None:

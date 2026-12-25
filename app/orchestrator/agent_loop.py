@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
 from app.db.models import Contact, FollowUpSession, Note, Task
+from app.db.session import get_session_factory
 from app.diadems.base import DiademContext, ToolSpec
 from app.diadems.registry import DiademRegistry
 from app.llm.client import DualModelClient
@@ -111,7 +112,33 @@ def _vec_cosine(a: list[float] | None, b: list[float] | None) -> float:
 
 
 def _is_read_tool(tool_name: str) -> bool:
-    return tool_name.startswith(_READ_PREFIXES) or tool_name in ("web_search", "draft_reply_suggestion")
+    return tool_name.startswith(_READ_PREFIXES) or tool_name in ("web_search", "draft_reply_suggestion", "calculate", "date_info")
+
+
+def _looks_multi_action_goal(text: str) -> bool:
+    """Return True when the user asked for 2+ distinct actions (e.g. 'check calendar and save note')."""
+    low = (text or "").lower()
+    if re.search(r"\b(and\s+(?:then\s+)?(?:send|email|save|add|create|schedule|reply|text|message|append)|then\s+(?:send|email|save|add|schedule|draft)|all\s+at\s+once)\b", low):
+        return True
+    verbs = sum(1 for p in (r"\bcalendar\b", r"\bemails?\b", r"\btasks?\b", r"\bnotes?\b", r"\bwh?a+t?s?a+p+p?\b") if re.search(p, low))
+    return verbs >= 2
+
+
+def _format_ephemeral_screen_context(surface_context: dict[str, Any] | None) -> str:
+    if not surface_context or not isinstance(surface_context, dict):
+        return ""
+    parts: list[str] = []
+    if surface_context.get("title"):
+        parts.append(f"Title: {str(surface_context['title'])[:200]}")
+    if surface_context.get("url"):
+        parts.append(f"URL: {str(surface_context['url'])[:300]}")
+    if surface_context.get("selected_text"):
+        parts.append(f"Selected: {str(surface_context['selected_text'])[:900]}")
+    if surface_context.get("page_excerpt"):
+        parts.append(f"Excerpt: {str(surface_context['page_excerpt'])[:1800]}")
+    if not parts:
+        return ""
+    return "[ACTIVE_SCREEN_CONTEXT — EPHEMERAL VIEW ONLY, NEVER SAVE TO PERMANENT MEMORY]\n" + "\n".join(parts) + "\n[/ACTIVE_SCREEN_CONTEXT]"
 
 
 def _compact_tool_catalog(tools: list[ToolSpec]) -> str:
@@ -363,9 +390,11 @@ def should_use_agent_loop(
     surface_context: dict[str, Any] | None = None,
     is_quoted_or_draft: bool = False,
     history: list[dict[str, str]] | None = None,
+    semantic_match: bool = False,
 ) -> bool:
     """Fast-path gate: engage Multi-Step ReAct Agent Loop v2 for actionable, multi-turn continuation,
-    or tool-requiring turns while keeping pure greetings, browser-surface drafts, and bio Q&A blazingly fast."""
+    semantic tool matches, or tool-requiring turns while keeping pure greetings, browser-surface drafts,
+    and bio Q&A blazingly fast."""
     if not cleaned:
         return False
     if _GREETING_ONLY_RE.match(cleaned):
@@ -380,6 +409,8 @@ def should_use_agent_loop(
         return True
     if _ACTIONABLE_AGENT_RE.search(cleaned):
         return True
+    if semantic_match and not surface_context:
+        return True
     # Multi-turn short-reply & pronoun/anaphora continuation:
     # Keep short replies ("pamify", "1", "happy christmas") AND pronoun/ordinal follow-ups
     # ("tell me more about the second one", "is it urgent?", "add one more bullet to it", "make it shorter")
@@ -388,8 +419,10 @@ def should_use_agent_loop(
         last_asst = next((m.get("content", "") for m in reversed(history) if m.get("role") == "assistant"), "")
         prev_user = next((m.get("content", "") for m in reversed(history) if m.get("role") == "user" and m.get("content", "").strip() != cleaned), "")
         prior_blob = f"{prev_user}\n{last_asst}"
+        has_numbered_or_list = bool(re.search(r"(?m)^\s*(?:\d+\.|[-*]\s+\*\*)", last_asst))
         has_prior_action_domain = bool(
             _ACTIONABLE_AGENT_RE.search(prior_blob)
+            or has_numbered_or_list
             or re.search(r"(?i)\b(unread emails?|pending tasks?|vault|note|calendar|whatsapp|contacts?|watch(?:es)?|approval|queued|drafted)\b", last_asst)
         )
         if last_asst and _ASSISTANT_ASKING_RE.search(last_asst.strip()) and has_prior_action_domain:
@@ -742,6 +775,7 @@ class TiaraAgentLoop:
         ctx: DiademContext,
         history: list[dict[str, str]] | None = None,
         scoped_diadem: str | None = None,
+        surface_context: dict[str, Any] | None = None,
         resume_session: FollowUpSession | None = None,
         user_answer: str | None = None,
         max_steps: int = MAX_REACT_STEPS,
@@ -894,8 +928,17 @@ class TiaraAgentLoop:
             diadem_filter=scoped_diadem if (scoped_diadem and scoped_diadem in self.registry.diadems) else None,
             exclude_diadems={"brain_dump"},
         )
+        # Lock out cross-channel email noise once a WhatsApp DM flow is active/confirmed (unless explicitly requested)
+        whatsapp_locked = (
+            confirmed_contact is not None
+            or any(t.startswith("waha_whatsapp.") for t in called_tools)
+            or bool(re.search(r"(?i)\bwh?a+t?s?a+p+p?\b", f"{effective_goal} {user_answer or ''}"))
+        ) and not re.search(r"(?i)\b(e-?mail|gmail|inbox|unread)\b", f"{effective_goal} {user_answer or ''}")
+        if whatsapp_locked:
+            tool_specs = [t for t in tool_specs if not t.diadem_name == "email"]
+
         # Ensure channel-unspecified messaging prompts have BOTH WhatsApp and Email tools visible
-        if not scoped_diadem and re.search(r"(?i)\b(message|text|dm|tell|send)\b", retrieval_query):
+        if not scoped_diadem and not whatsapp_locked and re.search(r"(?i)\b(message|text|dm|tell|send|reach\s+out|hit\s+up|ping)\b", retrieval_query):
             existing_names = {t.full_name for t in tool_specs}
             for extra_d in ("waha_whatsapp", "email"):
                 if extra_d in self.registry.diadems and self.registry.is_enabled(extra_d):
@@ -989,11 +1032,14 @@ class TiaraAgentLoop:
         paused_followup_card: dict[str, Any] | None = None
         hallucination_retried = False
 
+        surface_block = _format_ephemeral_screen_context(surface_context)
         for step_num in range(1, max_steps + 1):
             step_prompt = f"Goal: {effective_goal}"
+            if surface_block:
+                step_prompt += f"\n\n{surface_block}"
             if scratchpad:
                 step_prompt += "\n\nExecution Scratchpad:\n" + "\n".join(scratchpad[-10:])
-            step_prompt += f"\n\nStep {step_num}/{max_steps}: Decide your next single JSON action (`tool`, `ask_user`, or `respond`)."
+            step_prompt += f"\n\nStep {step_num}/{max_steps}: Decide your next single JSON action (`tool`, `tools`, `ask_user`, or `respond`)."
 
             msgs: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
             if history and not scratchpad:
@@ -1003,15 +1049,22 @@ class TiaraAgentLoop:
             yield {"type": "status", "text": f"Thinking (step {step_num})…"}
 
             try:
-                raw = await self.llm.chat(
-                    messages=msgs,
-                    role="agent",
-                    temperature=0.15,
-                    max_tokens=640,
-                    json_mode=True,
-                    think=False,
-                    allow_teacher=False,
+                llm_task = asyncio.create_task(
+                    self.llm.chat(
+                        messages=msgs,
+                        role="agent",
+                        temperature=0.15,
+                        max_tokens=640,
+                        json_mode=True,
+                        think=False,
+                        allow_teacher=False,
+                    )
                 )
+                while not llm_task.done():
+                    done_set, _ = await asyncio.wait({llm_task}, timeout=15.0)
+                    if llm_task not in done_set:
+                        yield {"type": "heartbeat"}
+                raw = await llm_task
             except Exception as exc:
                 final_reply = f"I hit a model error while working on that ({exc}). Please try again."
                 break
@@ -1104,6 +1157,11 @@ class TiaraAgentLoop:
                 opts = list(decision.get("options") or [])
                 focus_dim = str(decision.get("focus_dimension") or "Clarification").strip()
                 ctx_note = str(decision.get("context_note") or "").strip()
+                # Strip banned "personal or group chat" prompts deterministically (groups are always blocked)
+                if re.search(r"(?i)personal\s+(?:contact\s+)?or\s+(?:a\s+)?group\s+chat", ctx_note):
+                    ctx_note = ""
+                if re.search(r"(?i)personal\s+(?:contact\s+)?or\s+(?:a\s+)?group\s+chat", q):
+                    q = "Who would you like to send a WhatsApp DM to?"
 
                 # Check anti-noodling & ask round cap
                 is_dup = False
@@ -1213,7 +1271,49 @@ class TiaraAgentLoop:
             for _, dn, tn, _ in validated_batch:
                 yield {"type": "tool_start", "diadem": dn, "tool": tn}
 
-            async def _exec_one(ft: str, dn: str, tn: str, ta: dict[str, Any]) -> tuple[str, str, str, dict[str, Any], dict[str, Any], dict[str, Any] | None]:
+            async def _exec_one(
+                ft: str,
+                dn: str,
+                tn: str,
+                ta: dict[str, Any],
+                *,
+                isolated_session: bool = False,
+            ) -> tuple[str, str, str, dict[str, Any], dict[str, Any], dict[str, Any] | None]:
+                if isolated_session:
+                    factory = get_session_factory()
+                    async with factory() as iso_db:
+                        iso_ctx = DiademContext(
+                            db=iso_db,
+                            memory=ctx.memory,
+                            llm=ctx.llm,
+                            settings=ctx.settings,
+                            event_bus=ctx.event_bus,
+                        )
+                        intercept, guarded_args, disambig = await self._apply_read_before_write_guards(
+                            db=iso_db,
+                            ctx=iso_ctx,
+                            full_tool=ft,
+                            args=ta,
+                            called_tools=called_tools,
+                            effective_goal=effective_goal,
+                            scratchpad=scratchpad,
+                            history=history,
+                            confirmed_contact=confirmed_contact,
+                        )
+                        if intercept is not None:
+                            out = intercept
+                        else:
+                            called_tools.add(ft)
+                            out = await self.registry.execute_with_policy(
+                                full_tool_name=ft,
+                                args=guarded_args,
+                                ctx=iso_ctx,
+                                draft_text=self._format_approval_draft(tn, guarded_args),
+                                context_messages=[{"role": "user", "content": effective_goal}],
+                                is_owner_initiated=True,
+                            )
+                    return ft, dn, tn, guarded_args, out, disambig
+
                 intercept, guarded_args, disambig = await self._apply_read_before_write_guards(
                     db=db,
                     ctx=ctx,
@@ -1239,12 +1339,15 @@ class TiaraAgentLoop:
                     )
                 return ft, dn, tn, guarded_args, out, disambig
 
-            # Run parallel read batches concurrently via asyncio.gather; run single/write calls sequentially for DB safety
+            # Run parallel read batches concurrently via asyncio.gather with isolated DB sessions;
+            # run single or write calls sequentially on the main request session.
             all_reads = len(validated_batch) > 1 and all(_is_read_tool(tn) for _, _, tn, _ in validated_batch)
             if all_reads:
-                batch_results = await asyncio.gather(*(_exec_one(ft, dn, tn, ta) for ft, dn, tn, ta in validated_batch))
+                batch_results = await asyncio.gather(
+                    *(_exec_one(ft, dn, tn, ta, isolated_session=True) for ft, dn, tn, ta in validated_batch)
+                )
             else:
-                batch_results = [await _exec_one(ft, dn, tn, ta) for ft, dn, tn, ta in validated_batch]
+                batch_results = [await _exec_one(ft, dn, tn, ta, isolated_session=False) for ft, dn, tn, ta in validated_batch]
 
             for full_tool, d_name, t_name, guarded_args, outcome, disambig in batch_results:
                 if disambig is not None:
@@ -1296,6 +1399,37 @@ class TiaraAgentLoop:
                                 "summary": str(res_obj.get("summary") or f"Ran {t_name}")[:120],
                                 "workspace_id": d_name,
                             }
+
+            # Post-Approval Runaway Guard: if a single-intent communication/event write just queued an approval card,
+            # complete cleanly right away instead of burning 2-3 more LLM steps or queuing unrelated writes!
+            queued_comm = next(
+                (
+                    (ft, ga, out)
+                    for ft, _, _, ga, out, _ in batch_results
+                    if out.get("status") == "queued_for_approval"
+                    and ft
+                    in (
+                        "waha_whatsapp.send_personal_reply",
+                        "email.send_email",
+                        "email.reply_to_email",
+                        "google_calendar.create_event",
+                    )
+                ),
+                None,
+            )
+            if queued_comm is not None and not _looks_multi_action_goal(effective_goal):
+                q_ft, q_args, q_out = queued_comm
+                q_code = str(q_out.get("short_code") or "")
+                if q_ft == "waha_whatsapp.send_personal_reply":
+                    who = str(q_args.get("contact_name") or q_args.get("chat_id") or "your contact").strip()
+                    final_reply = f"Queued your WhatsApp message to **{who}** for your approval (`{q_code}`). Review the card below and tap **Approve** to send."
+                elif q_ft in ("email.send_email", "email.reply_to_email"):
+                    who = str(q_args.get("to") or f"email #{q_args.get('email_id', '')}").strip()
+                    final_reply = f"Queued your email to **{who}** for your approval (`{q_code}`). Review the card below and tap **Approve** to send."
+                else:
+                    ev_name = str(q_args.get("summary") or "calendar event").strip()
+                    final_reply = f"Queued **{ev_name}** for your approval (`{q_code}`). Review the card below and tap **Approve** to execute."
+                break
 
         # Fallback if loop exhausted max_steps without explicit `respond` or `ask_user`
         if not final_reply and paused_followup_card is None:
@@ -1391,6 +1525,7 @@ class TiaraAgentLoop:
         ctx: DiademContext,
         history: list[dict[str, str]] | None = None,
         scoped_diadem: str | None = None,
+        surface_context: dict[str, Any] | None = None,
         resume_session: FollowUpSession | None = None,
         user_answer: str | None = None,
         max_steps: int = MAX_REACT_STEPS,
@@ -1411,6 +1546,7 @@ class TiaraAgentLoop:
             ctx=ctx,
             history=history,
             scoped_diadem=scoped_diadem,
+            surface_context=surface_context,
             resume_session=resume_session,
             user_answer=user_answer,
             max_steps=max_steps,

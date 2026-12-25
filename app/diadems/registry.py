@@ -690,6 +690,16 @@ class DiademRegistry:
 
         self._tool_vec_cache = cache
         scored.sort(key=lambda x: x[0], reverse=True)
+        # Do not let daily_briefing.compile_briefing crowd out focused single-Diadem reads unless explicitly asked
+        wants_briefing = bool(
+            re.search(r"\b(brief(?:ing)?|my\s+day|overview|morning|summary\s+of\s+(?:my\s+)?day|prioritized\s+plan|all\s+at\s+once)\b", q_low)
+        )
+        if not wants_briefing and not diadem_filter:
+            adjusted: list[tuple[float, ToolSpec]] = []
+            for sc, tool in scored:
+                adjusted.append((sc - (0.28 if tool.full_name == "daily_briefing.compile_briefing" else 0.0), tool))
+            adjusted.sort(key=lambda x: x[0], reverse=True)
+            scored = adjusted
         chosen: list[ToolSpec] = [t for _, t in scored[:top_k]]
         chosen_names = {t.full_name for t in chosen}
 
@@ -700,9 +710,13 @@ class DiademRegistry:
             "google_calendar.update_event": ["google_calendar.list_events"],
             "google_calendar.delete_event": ["google_calendar.list_events"],
             "email.reply_to_email": ["email.list_unread", "email.search_emails"],
+            "email.send_email": ["email.search_emails"],
             "tasks_calendar.update_task": ["tasks_calendar.list_tasks"],
             "tasks_calendar.complete_task": ["tasks_calendar.list_tasks"],
+            "tasks_calendar.delete_task": ["tasks_calendar.list_tasks"],
             "notetaker.delete_note": ["notetaker.search_notes"],
+            "notetaker.append_to_note": ["notetaker.search_notes"],
+            "notetaker.update_note": ["notetaker.search_notes"],
         }
         for name in list(chosen_names):
             for comp in companions.get(name, ()):
@@ -711,6 +725,46 @@ class DiademRegistry:
                     chosen_names.add(comp)
 
         return chosen[: max(top_k + 2, 10)]
+
+    async def should_route_to_agent_semantically(
+        self,
+        query: str,
+        embedder: Any,
+        *,
+        threshold: float = 0.56,
+    ) -> bool:
+        """Fast (<2ms cached) semantic check: does `query` align strongly with ANY active tool?
+        Enables innate natural-language intent detection across single OR multi-domain prompts
+        without depending on rigid keywords or slash commands."""
+        q = (query or "").strip()
+        if not q or len(q.split()) < 3:
+            return False
+        all_tools = [t for t in await self.list_active_tools() if t.diadem_name != "brain_dump"]
+        if not all_tools:
+            return False
+
+        import math
+
+        def _cos(a: list[float], b: list[float]) -> float:
+            dot = sum(x * y for x, y in zip(a, b))
+            na = math.sqrt(sum(x * x for x in a)) or 1.0
+            nb = math.sqrt(sum(y * y for y in b)) or 1.0
+            return dot / (na * nb)
+
+        cache: dict[str, list[float]] = getattr(self, "_tool_vec_cache", {})
+        q_emb = embedder.embed(q)
+        best = 0.0
+        for tool in all_tools:
+            vec = cache.get(tool.full_name)
+            if vec is None:
+                doc = f"{tool.diadem_name.replace('_', ' ')} {tool.name.replace('_', ' ')} {tool.description}"
+                vec = embedder.embed(doc)
+                cache[tool.full_name] = vec
+            sim = _cos(q_emb, vec)
+            if sim > best:
+                best = sim
+        self._tool_vec_cache = cache
+        return best >= threshold
 
     async def retrieve_relevant_tools(
         self,
@@ -763,7 +817,10 @@ class DiademRegistry:
         tool_manifest_tier = diadem.get_tool_default_tier(tool_name)
         sjson = self._settings_cache.get(diadem_name) or {}
         override_tier = sjson.get("autonomy_tier")
-        is_read_only = tool_name.startswith(("list_", "get_", "search_", "check_", "fetch_", "compile_", "summarize_", "read_")) or tool_name == "draft_reply_suggestion"
+        is_read_only = (
+            tool_name.startswith(("list_", "get_", "search_", "check_", "fetch_", "compile_", "summarize_", "read_"))
+            or tool_name in ("draft_reply_suggestion", "web_search", "calculate", "date_info")
+        )
         # Read-only tools stay auto_act unless Escalate; mutating/write tools ALWAYS obey user's Autonomy Policy
         if is_read_only and tool_manifest_tier == "auto_act" and override_tier != "escalate":
             default_tier = AutonomyTier.AUTO_ACT

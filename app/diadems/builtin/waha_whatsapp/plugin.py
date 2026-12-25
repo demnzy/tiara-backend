@@ -154,6 +154,35 @@ class WAHAWhatsAppDiadem(BaseDiadem):
                             _add(name, jid, [name], recency_bonus=bonus)
                 except Exception:
                     pass
+
+                # 1c. Merge duplicate @lid <-> @c.us entries belonging to the same person via /lids
+                try:
+                    lr = await client.get(
+                        f"{base_url}/api/{session}/lids",
+                        params={"limit": 200},
+                        headers=headers,
+                    )
+                    if lr.status_code == 200 and isinstance(lr.json(), list):
+                        lid_to_pn: dict[str, str] = {}
+                        for entry in lr.json():
+                            if isinstance(entry, dict) and entry.get("lid") and entry.get("pn"):
+                                lid_to_pn[str(entry["lid"]).strip()] = str(entry["pn"]).strip()
+                        if lid_to_pn:
+                            by_jid = {d["chat_id"]: d for d in directory}
+                            to_drop: set[str] = set()
+                            for lid_jid, pn_jid in lid_to_pn.items():
+                                lid_entry = by_jid.get(lid_jid)
+                                pn_entry = by_jid.get(pn_jid)
+                                if lid_entry and pn_entry:
+                                    for al in lid_entry["aliases"]:
+                                        if al and al not in pn_entry["aliases"]:
+                                            pn_entry["aliases"].append(al)
+                                    pn_entry["recency_bonus"] = max(pn_entry["recency_bonus"], lid_entry["recency_bonus"])
+                                    to_drop.add(lid_jid)
+                            if to_drop:
+                                directory = [d for d in directory if d["chat_id"] not in to_drop]
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -327,6 +356,13 @@ class WAHAWhatsAppDiadem(BaseDiadem):
         if scored and scored[0]["score"] >= 0.90:
             if len(scored) == 1 or (scored[0]["score"] - scored[1]["score"]) >= 0.08:
                 return scored[0], top_candidates
+            # If tied candidates within 0.08 share the exact same normalized contact name (e.g. duplicate @lid + @c.us),
+            # prefer the @c.us entry as an unambiguous exact match!
+            top_norm = self._norm_contact_text(scored[0]["name"])
+            tied_close = [c for c in scored if (scored[0]["score"] - c["score"]) < 0.08]
+            if top_norm and all(self._norm_contact_text(c["name"]) == top_norm for c in tied_close):
+                cus_hit = next((c for c in tied_close if str(c["chat_id"]).endswith("@c.us")), scored[0])
+                return cus_hit, top_candidates
         return None, top_candidates
 
     async def resolve_dm_contacts(self, target: str, ctx: DiademContext) -> list[dict[str, str]]:
