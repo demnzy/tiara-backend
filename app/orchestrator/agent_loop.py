@@ -376,6 +376,7 @@ class TiaraAgentLoop:
         settings: Settings,
         format_approval_draft: Callable[[str, dict[str, Any]], str],
         sanitize_reply: Callable[[str], str],
+        evaluator: Any = None,
     ) -> None:
         self.llm = llm
         self.memory = memory
@@ -383,6 +384,7 @@ class TiaraAgentLoop:
         self.settings = settings
         self._format_approval_draft = format_approval_draft
         self._sanitize_reply = sanitize_reply
+        self.evaluator = evaluator
 
     async def _embed_safe(self, text: str) -> list[float] | None:
         try:
@@ -678,6 +680,12 @@ class TiaraAgentLoop:
 
         tool_catalog = _compact_tool_catalog(tool_specs)
         static_dossier = await self.memory.build_static_dossier(db)
+        lessons_block = ""
+        if self.evaluator is not None:
+            try:
+                lessons_block = await self.evaluator.retrieve_lessons_block(db, query=retrieval_query, top_k=3)
+            except Exception:
+                lessons_block = ""
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC (%A)")
 
         scope_hint = ""
@@ -707,6 +715,7 @@ class TiaraAgentLoop:
             '   - Ask Tobi:           {"action": "ask_user", "question": "<question>", "options": ["(Recommended) ...", "..."], "focus_dimension": "<2-4 words>", "context_note": "<optional>"}\n'
             '   - Finish:             {"action": "respond", "reply": "<concise grounded final answer>"}\n'
             f"\nAVAILABLE TOOLS:\n{tool_catalog}\n"
+            + (f"\n{lessons_block}\n" if lessons_block else "")
             + (f"\n{static_dossier}\n" if static_dossier else "")
         )
 
@@ -1108,7 +1117,7 @@ class TiaraAgentLoop:
             "type": "done",
             "reply": final_reply,
             "learned_fact_key": None,
-            "tool_result": {"status": "agent_loop_v2", "steps": len(scratchpad)},
+            "tool_result": {"status": "agent_loop_v2", "steps": len(scratchpad), "tools_called": sorted(called_tools)},
             "diadem_action": last_diadem_action,
             "ui_card": collected_ui_cards[-1] if collected_ui_cards else None,
             "ui_cards": collected_ui_cards,

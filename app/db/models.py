@@ -12,6 +12,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Integer,
     JSON,
     String,
     Text,
@@ -271,5 +272,26 @@ class FollowUpSession(Base):
     asked_questions_json: Mapped[list] = mapped_column(JSON, default=list)
     deliverable_kind: Mapped[str] = mapped_column(String(24), default="auto")  # auto | plan | direct
     status: Mapped[str] = mapped_column(String(24), default="awaiting_answer", index=True)  # awaiting_answer | completed | cancelled | parked
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class AgentLesson(Base):
+    """Reflexion / Procedural Lesson Memory: mistakes automatically caught by the independent
+    post-turn evaluator and semantically injected into future turns to prevent repeat errors."""
+
+    __tablename__ = "agent_lessons"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    trigger_pattern: Mapped[str] = mapped_column(String(240))
+    failure_type: Mapped[str] = mapped_column(String(48), index=True)  # hallucinated_action | wrong_tool | missed_context | persona_bleed | format_leak | user_correction
+    lesson_rule: Mapped[str] = mapped_column(Text)
+    example_user_msg: Mapped[str] = mapped_column(Text, default="")
+    bad_reply: Mapped[str] = mapped_column(Text, default="")
+    better_reply: Mapped[str] = mapped_column(Text, default="")
+    embedding: Mapped[list[float] | None] = mapped_column(EmbeddingVector(384), nullable=True)
+    times_applied: Mapped[int] = mapped_column(Integer, default=0)
+    times_reinforced: Mapped[int] = mapped_column(Integer, default=1)
+    active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)

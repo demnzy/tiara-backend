@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+import asyncio
 from datetime import datetime, timedelta, timezone
 import json
 import math
@@ -15,9 +16,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
 from app.db.models import AgentPlan, ApprovalItem, Contact, FollowUpSession, MessageLog, Task
+from app.db.session import get_session_factory
 from app.diadems.base import DiademContext
 from app.diadems.registry import DiademRegistry
 from app.events.bus import EventBus
+from app.learning.evaluator import SelfLearningEvaluator, detect_implicit_correction
 from app.llm.client import DualModelClient
 from app.memory.service import MemoryService, _EXPLICIT_TEACH_RE, is_question_or_command
 from app.orchestrator.agent_loop import TiaraAgentLoop, should_use_agent_loop
@@ -247,6 +250,11 @@ class TiaraOrchestrator:
         self.registry = registry
         self.event_bus = event_bus
         self.settings = settings or get_settings()
+        self.evaluator = SelfLearningEvaluator(
+            llm=self.llm,
+            embedder=self.memory.embedder,
+            owner_name=self.settings.owner_name,
+        )
         self.agent_loop = TiaraAgentLoop(
             llm=self.llm,
             memory=self.memory,
@@ -254,7 +262,56 @@ class TiaraOrchestrator:
             settings=self.settings,
             format_approval_draft=_format_approval_draft,
             sanitize_reply=_sanitize_and_ground_reply,
+            evaluator=self.evaluator,
         )
+
+    def _schedule_background_evaluation(
+        self,
+        *,
+        user_msg: str,
+        reply: str,
+        tools_called: list[str] | None = None,
+        history: list[dict[str, str]] | None = None,
+    ) -> None:
+        """Fire-and-forget independent post-turn evaluation (0ms latency impact on live chat).
+        Catches BOTH implicit user corrections on Turn N+1 AND deterministic/critic mistakes on Turn N."""
+        if not user_msg or not reply:
+            return
+        # Skip background LLM critic during offline preview fallback
+        if "**Local Preview Mode**" in reply:
+            return
+
+        async def _runner() -> None:
+            try:
+                factory = get_session_factory()
+                async with factory() as eval_db:
+                    # 1. Check if this user message is an implicit correction of Tiara's PREVIOUS reply
+                    corr = detect_implicit_correction(user_msg, history)
+                    if corr is not None:
+                        await self.evaluator.evaluate_and_learn(
+                            eval_db,
+                            user_msg=corr["prior_user"],
+                            reply=corr["prior_reply"],
+                            tools_called=[],
+                            user_correction=corr["correction"],
+                            run_llm_critic=True,
+                        )
+                    # 2. Independently audit the current completed turn (deterministic 0ms + critic when warranted)
+                    await self.evaluator.evaluate_and_learn(
+                        eval_db,
+                        user_msg=user_msg,
+                        reply=reply,
+                        tools_called=list(tools_called or []),
+                        run_llm_critic=False,  # Deterministic 0ms audit on every turn; LLM critic reserved for corrections/flag hits to keep CPU fast!
+                    )
+            except Exception:
+                pass
+
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(_runner())
+        except RuntimeError:
+            pass
 
     def _extract_slash_diadem(self, text: str, active_diadem: str | None = None) -> tuple[str | None, str]:
         """Detect a `/diadem` mention anywhere in the sentence (start or mid-sentence) without matching URLs."""
@@ -1776,8 +1833,16 @@ class TiaraOrchestrator:
                 scoped_diadem=explicit_only,
             ):
                 if ev.get("type") == "done":
-                    db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=ev.get("reply", "")))
+                    done_reply = ev.get("reply", "")
+                    db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=done_reply))
                     await db.commit()
+                    tr = ev.get("tool_result") if isinstance(ev.get("tool_result"), dict) else {}
+                    self._schedule_background_evaluation(
+                        user_msg=cleaned,
+                        reply=done_reply,
+                        tools_called=list(tr.get("tools_called") or []),
+                        history=history,
+                    )
                 yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
             return
 
@@ -1821,6 +1886,9 @@ class TiaraOrchestrator:
 
         now_wat = datetime.now(_WAT_TZ).strftime("%A, %b %d, %Y · %I:%M %p WAT").replace(" 0", " ")
         sys_prompt = ASSISTANT_SYSTEM_PROMPT.format(owner_name=self.settings.owner_name, now_wat=now_wat)
+        lessons_block = await self.evaluator.retrieve_lessons_block(db, query=user_prompt, top_k=3)
+        if lessons_block:
+            sys_prompt += "\n" + lessons_block
         if static_dossier:
             sys_prompt += "\n" + static_dossier
 
@@ -2000,6 +2068,12 @@ class TiaraOrchestrator:
 
         db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=reply))
         await db.commit()
+        self._schedule_background_evaluation(
+            user_msg=cleaned,
+            reply=reply,
+            tools_called=[c["name"] for c in pending_calls] if pending_calls else [],
+            history=history,
+        )
         yield f"data: {json.dumps({'type': 'done', 'reply': reply, 'learned_fact_key': None, 'diadem_action': last_diadem_action, 'ui_card': last_ui_card, 'approval_card': last_approval_card}, ensure_ascii=False)}\n\n"
 
     async def _build_live_planning_context(

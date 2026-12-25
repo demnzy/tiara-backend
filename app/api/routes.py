@@ -19,7 +19,7 @@ from app.auth.security import (
     verify_waha_hmac,
 )
 from app.config import Settings, get_settings
-from app.db.models import AgentPlan, ApprovalItem, Contact, DPOFeedbackPair, Episode, Fact, FollowUpSession, MessageLog, Note, SignalWatch, Task
+from app.db.models import AgentLesson, AgentPlan, ApprovalItem, Contact, DPOFeedbackPair, Episode, Fact, FollowUpSession, MessageLog, Note, SignalWatch, Task
 from app.db.session import get_db
 
 router = APIRouter(prefix="/v1")
@@ -621,6 +621,59 @@ async def trigger_sleep_compute_endpoint(
 ):
     """Run an on-demand Sleep-Time Compute pass (HippoRAG 2 backfill + `[SLEEP_INSIGHTS]` synthesis)."""
     return await request.app.state.memory.run_sleep_time_compute(db=db, llm=request.app.state.llm)
+
+
+# --- Automated Self-Learning & Procedural Lesson Memory ---
+
+@router.get("/learning/lessons")
+async def list_agent_lessons(
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    rows = (
+        await db.execute(select(AgentLesson).where(AgentLesson.active.is_(True)).order_by(AgentLesson.times_reinforced.desc(), AgentLesson.updated_at.desc()).limit(50))
+    ).scalars().all()
+    return [
+        {
+            "id": r.id,
+            "trigger_pattern": r.trigger_pattern,
+            "failure_type": r.failure_type,
+            "lesson_rule": r.lesson_rule,
+            "times_applied": r.times_applied,
+            "times_reinforced": r.times_reinforced,
+            "updated_at": r.updated_at.isoformat() if r.updated_at else None,
+        }
+        for r in rows
+    ]
+
+
+@router.delete("/learning/lessons/{lesson_id}")
+async def delete_agent_lesson(
+    lesson_id: str,
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    row = (await db.execute(select(AgentLesson).where(AgentLesson.id == lesson_id))).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Lesson {lesson_id!r} not found.")
+    row.active = False
+    await db.commit()
+    return {"deleted": True, "id": lesson_id}
+
+
+@router.get("/learning/stats")
+async def learning_stats(
+    _owner: str = Depends(require_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    lessons = (await db.execute(select(AgentLesson).where(AgentLesson.active.is_(True)))).scalars().all()
+    dpo_rows = (await db.execute(select(DPOFeedbackPair))).scalars().all()
+    return {
+        "active_lessons": len(lessons),
+        "total_reinforcements": sum(int(r.times_reinforced or 1) for r in lessons),
+        "total_applications": sum(int(r.times_applied or 0) for r in lessons),
+        "total_dpo_pairs": len(dpo_rows),
+    }
 
 
 @router.get("/health/llm")
