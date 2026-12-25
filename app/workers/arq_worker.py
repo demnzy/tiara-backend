@@ -76,7 +76,10 @@ async def nightly_memory_consolidation(ctx: dict) -> int:
         rows = (
             await db.execute(
                 select(MessageLog)
-                .where(MessageLog.consolidated.is_(False), MessageLog.channel == "api")
+                .where(
+                    MessageLog.consolidated.is_(False),
+                    MessageLog.channel.in_(("api", "flutter_app", "chrome_ext", "android_overlay", "voice_api")),
+                )
                 .order_by(MessageLog.created_at.asc())
                 .limit(100)
             )

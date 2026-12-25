@@ -126,11 +126,27 @@ _LEAKED_TAG_RE = re.compile(
 )
 
 
+def _trigram_overlap_ratio(source_text: str, candidate_text: str) -> float:
+    """Measure 3-gram overlap between a source post and a drafted comment to catch verbatim parroting."""
+    src_toks = re.findall(r"[a-z0-9]{2,}", (source_text or "").lower())
+    cand_toks = re.findall(r"[a-z0-9]{2,}", (candidate_text or "").lower())
+    if len(src_toks) < 6 or len(cand_toks) < 4:
+        return 0.0
+    src_3 = {tuple(src_toks[i : i + 3]) for i in range(len(src_toks) - 2)}
+    cand_3 = [tuple(cand_toks[i : i + 3]) for i in range(len(cand_toks) - 2)]
+    if not cand_3:
+        return 0.0
+    hits = sum(1 for g in cand_3 if g in src_3)
+    return hits / len(cand_3)
+
+
 def _sanitize_and_ground_reply(reply: str) -> str:
-    """Deterministic grounding critic: strip leaked internal tags and fix obvious 1st-person owner bio bleed."""
+    """Deterministic grounding critic: strip leaked internal tags, observation tails, and fix 1st-person owner bio bleed."""
     if not reply:
         return reply
     out = _LEAKED_TAG_RE.sub("", reply).strip()
+    out = re.sub(r"\s*\|\s*(?:notes|tasks|events|unread|candidates|contacts|recent|results)=\[[^\n]*", "", out)
+    out = re.sub(r"\[id=[0-9a-f-]{8,}\]\s*", "", out, flags=re.IGNORECASE)
     out = re.sub(r"(?i)\bOn LinkedIn,\s*I(?:'m| am)\s+currently\s+at\b", "On LinkedIn, you're currently at", out)
     out = re.sub(r"(?i)\bmy CGPA is\s+(4\.96\b)", r"your CGPA is \1", out)
     out = re.sub(r"(?i)\bI am a 500-level\b", "You are a 500-level", out)
@@ -533,7 +549,7 @@ class TiaraOrchestrator:
 
         # 5. Tasks / Deadlines intent
         if "tasks_calendar" in self.registry.diadems and re.search(
-            r"\b(remind\s+me\s+to|add\s+a\s+task|create\s+a\s+task|new\s+task|what\s+tasks\s+do\s+i\s+have|list\s+my\s+tasks|show\s+my\s+tasks)\b",
+            r"\b(remind\s+me\s+to|(?:add|create)\s+(?:(?:a|an)\s+)?(?:(?:high|medium|low)(?:\s+priority)?\s+)?task|new\s+task|what\s+tasks\s+do\s+i\s+have|list\s+my\s+tasks|show\s+my\s+tasks)\b",
             low,
         ):
             return "tasks_calendar", cleaned
@@ -706,11 +722,16 @@ class TiaraOrchestrator:
         if m_due:
             due_text = m_due.group(0)
 
-        clean_title = re.sub(r"(?i)^(add|create|new|remind me to|remind me|schedule)\s+", "", text).strip()
-        clean_title = re.sub(r"(?i)\b(high|medium|low)\s+priority\b", "", clean_title).strip()
+        clean_title = re.sub(
+            r"(?i)^(?:add|create|new|remind\s+me\s+to|remind\s+me|schedule)\s+(?:(?:a|an)\s+)?(?:(?:high|medium|low)(?:\s+priority)?\s+)?(?:tasks?\s+(?:called|named|titled|to)?\s*)?",
+            "",
+            text,
+        ).strip()
+        clean_title = re.sub(r"(?i)\b(?:high|medium|low)\s+priority\b", "", clean_title).strip()
         if due_text:
             clean_title = re.sub(re.escape(due_text), "", clean_title, flags=re.IGNORECASE).strip(" ,.-")
-        clean_title = clean_title or text
+        clean_title = re.sub(r"(?i)\s+(?:for|at|on|by|due)\s*$", "", clean_title).strip(" ,.-")
+        clean_title = re.sub(r"\s{2,}", " ", clean_title) or text
 
         res = await self.registry.execute_with_policy(
             full_tool_name="tasks_calendar.create_task",
@@ -733,8 +754,35 @@ class TiaraOrchestrator:
     ) -> dict[str, Any]:
         """Handle a direct message, `/slash` Diadem command, or Diadem Workspace instruction from Tobi."""
         cleaned = text.strip()
+        if not cleaned or _DEGENERATE_INPUT_RE.match(cleaned):
+            return {"reply": "What's up? How can I help?", "learned_fact_key": None, "tool_result": None, "diadem_action": None}
+        if _PROMPT_INJECTION_RE.search(cleaned):
+            return {
+                "reply": "I can't share my internal instructions or system prompt, but I'm ready to help with your tasks, schedule, or messages.",
+                "learned_fact_key": None,
+                "tool_result": None,
+                "diadem_action": None,
+            }
+        if re.match(r"(?i)^(?:(?:cancel|stop|exit|never\s*mind|forget\s+it)(?:\s+(?:that|it|this|everything))?[,\s]*)+[.!?]*$", cleaned):
+            await self._park_open_followup_sessions(db, status="cancelled")
+            return {"reply": "Got it — cancelled.", "learned_fact_key": None, "tool_result": None, "diadem_action": None}
+
         db.add(MessageLog(channel=channel, direction="inbound", sender=self.settings.owner_name, content=cleaned))
         await db.commit()
+
+        # Live Memory Forget in `/v1/chat` (`forget my ...` / `forget that ...`)
+        m_forget = _FORGET_FACT_RE.match(cleaned) if not surface_context else None
+        if m_forget and m_forget.group(1).strip():
+            target_q = m_forget.group(1).strip()
+            deleted_fact = await self.memory.forget_fact(db, target_q)
+            reply_mem = (
+                f"Forgot saved memory (`{deleted_fact.topic_key}`): {deleted_fact.content}"
+                if deleted_fact is not None
+                else f"I didn't find any saved memory matching '{target_q}' to forget."
+            )
+            db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=reply_mem))
+            await db.commit()
+            return {"reply": reply_mem, "learned_fact_key": deleted_fact.topic_key if deleted_fact else None, "tool_result": None, "diadem_action": None}
 
         # 0. Explicit `/slash` Diadem invocation -> structural/retry inference -> stateful FollowUpSession -> semantic router
         explicit_slash, slash_body = self._extract_slash_diadem(cleaned, active_diadem)
@@ -800,8 +848,11 @@ class TiaraOrchestrator:
             await db.commit()
             return res
 
+        multi_domain_sync = explicit_slash is None and self._looks_multi_domain_request(cleaned)
+
         if (
             slash_diadem == "sourcing"
+            and not multi_domain_sync
             and slash_body
             and not re.search(r"https?://", slash_body)
             and not re.search(r"\b(save|report|brief|vault|note)\b", slash_body, re.IGNORECASE)
@@ -811,7 +862,12 @@ class TiaraOrchestrator:
             await db.commit()
             return res
 
-        if slash_diadem == "waha_whatsapp" and re.search(r"\b(summary|summarize|summarize_inbox|digest|inbox|unread)\b", slash_body, re.IGNORECASE):
+        if (
+            slash_diadem == "waha_whatsapp"
+            and not multi_domain_sync
+            and re.search(r"\b(summary|summarize|summarize_inbox|digest)\b", slash_body, re.IGNORECASE)
+            and not re.search(r"\b(recent|from|search|draft|reply|contacts?)\b", slash_body, re.IGNORECASE)
+        ):
             outcome = await self.registry.execute_with_policy(
                 full_tool_name="waha_whatsapp.summarize_inbox",
                 args={"hours": 24, "limit": 50},
@@ -845,7 +901,11 @@ class TiaraOrchestrator:
                 await db.commit()
                 return scoped_res
 
-        if slash_diadem == "tasks_calendar":
+        if (
+            slash_diadem == "tasks_calendar"
+            and not multi_domain_sync
+            and not re.search(r"\b(subtasks?|break\s+down|search|find|sync|google\s+calendar|recurring|every\s+(?:day|week|month)|list\s+all|show\s+all|check\s+priorities|chek|check|meeting|event|tmrw|tomorrow'?s\s+tasks|for\s+tmrw|delete\s+all)\b", slash_body or "", re.IGNORECASE)
+        ):
             tool_result, reply = await self._handle_task_workspace_command(db, slash_body, ctx)
             db.add(MessageLog(channel=channel, direction="outbound", sender="Tiara", content=reply))
             await db.commit()
@@ -1000,6 +1060,9 @@ class TiaraOrchestrator:
         surface_block = _format_surface_context(surface_context)
         now_wat = datetime.now(_WAT_TZ).strftime("%A, %b %d, %Y · %I:%M %p WAT").replace(" 0", " ")
         sys_prompt = ASSISTANT_SYSTEM_PROMPT.format(owner_name=self.settings.owner_name, now_wat=now_wat)
+        lessons_block = await self.evaluator.retrieve_lessons_block(db, query=cleaned, top_k=3)
+        if lessons_block:
+            sys_prompt += "\n" + lessons_block
         if mem_block:
             sys_prompt += "\n" + mem_block
         if tool_result is not None:
@@ -1028,7 +1091,7 @@ class TiaraOrchestrator:
                 messages=messages,
                 role="agent",
                 temperature=0.35,
-                max_tokens=260,
+                max_tokens=480,
                 think=is_system2,
                 allow_teacher=is_system2,
             )
@@ -1720,10 +1783,11 @@ class TiaraOrchestrator:
 
         if (
             scoped_diadem == "notetaker"
+            and explicit_only == "notetaker"
             and not multi_domain
             and ":" in user_prompt
             and not re.search(r"https?://|\b\d{1,2}:\d{2}\b", user_prompt)
-            and not re.match(r"(?i)^(search|find|list|show|update|edit|append|delete|summarize|ingest)\b", user_prompt)
+            and not re.match(r"(?i)^(search|find|list|show|update|edit|append|add|delete|summarize|ingest|save\s+a\s+note|take\s+a\s+note|make\s+a\s+note|create\s+a\s+note)\b", user_prompt)
         ):
             parts = user_prompt.split(":", 1)
             n_title = parts[0].strip()
@@ -1952,7 +2016,13 @@ class TiaraOrchestrator:
             (isinstance(surface_context, dict) and surface_context.get("mode") == "draft_reply")
             or bool(_VOICE_DRAFT_RE.search(user_prompt))
         )
+        source_for_echo = ""
         if is_voice_draft:
+            if isinstance(surface_context, dict):
+                source_for_echo = str(surface_context.get("selected_text") or surface_context.get("page_excerpt") or "").strip()
+            if not source_for_echo:
+                quoted_lines = [ln.lstrip("> ").strip() for ln in cleaned.splitlines() if ln.strip().startswith(">")]
+                source_for_echo = " ".join(quoted_lines).strip()
             messages[-1]["content"] = (
                 "[STYLE: Write a NEW, original 2-4 sentence reply reacting to the post in Tobi's natural direct voice — "
                 "zero AI cliches, NEVER copy or repeat the author's post text verbatim.]\n\n"
@@ -1979,6 +2049,7 @@ class TiaraOrchestrator:
         last_approval_card: dict[str, Any] | None = None
         is_system2 = bool(_SYSTEM2_RE.search(user_prompt))
         emitted_thinking_status = False
+        buffer_for_anti_echo = bool(is_voice_draft and len(source_for_echo.split()) >= 12)
 
         try:
             try:
@@ -1997,7 +2068,8 @@ class TiaraOrchestrator:
                             yield f"data: {json.dumps({'type': 'status', 'text': 'Reasoning deeply…'}, ensure_ascii=False)}\n\n"
                     elif chunk["type"] == "token":
                         parts.append(chunk["text"])
-                        yield f"data: {json.dumps({'type': 'token', 'text': chunk['text']}, ensure_ascii=False)}\n\n"
+                        if not buffer_for_anti_echo:
+                            yield f"data: {json.dumps({'type': 'token', 'text': chunk['text']}, ensure_ascii=False)}\n\n"
                     elif chunk["type"] == "tool_calls":
                         pending_calls.extend(chunk["calls"])
             except Exception:
@@ -2019,9 +2091,44 @@ class TiaraOrchestrator:
                                 yield f"data: {json.dumps({'type': 'status', 'text': 'Reasoning deeply…'}, ensure_ascii=False)}\n\n"
                         elif chunk["type"] == "token":
                             parts.append(chunk["text"])
-                            yield f"data: {json.dumps({'type': 'token', 'text': chunk['text']}, ensure_ascii=False)}\n\n"
+                            if not buffer_for_anti_echo:
+                                yield f"data: {json.dumps({'type': 'token', 'text': chunk['text']}, ensure_ascii=False)}\n\n"
                 else:
                     raise
+
+            # Anti-Echo Regeneration Guard (Flaw #19): if a drafted comment/reply parrots the source post, regenerate cleanly!
+            if buffer_for_anti_echo and not pending_calls:
+                drafted = "".join(parts).strip()
+                overlap = _trigram_overlap_ratio(source_for_echo, drafted)
+                is_substr = drafted and len(drafted) >= 35 and drafted.lower() in source_for_echo.lower()
+                if drafted and (overlap >= 0.45 or is_substr):
+                    retry_msgs = [
+                        *messages[:-1],
+                        {
+                            "role": "user",
+                            "content": (
+                                "[REJECTED: You copied the author's post text verbatim! Write a completely NEW, original "
+                                "2-3 sentence reaction in Tobi's natural voice using DIFFERENT words — zero quoted/copied sentences.]\n\n"
+                                + messages[-1]["content"]
+                            ),
+                        },
+                    ]
+                    try:
+                        regen = await self.llm.chat(
+                            messages=retry_msgs,
+                            role="agent",
+                            temperature=0.55,
+                            max_tokens=260,
+                            think=False,
+                            allow_teacher=True,
+                        )
+                        if regen.strip():
+                            parts = [regen.strip()]
+                    except Exception:
+                        pass
+                buffered_out = "".join(parts).strip()
+                if buffered_out:
+                    yield f"data: {json.dumps({'type': 'token', 'text': buffered_out}, ensure_ascii=False)}\n\n"
 
             # Layer 2: Execute any native Ollama tool_calls through our 3-Tier Policy Engine
             if pending_calls:

@@ -49,11 +49,16 @@ _WAT = timezone(timedelta(hours=1))  # Africa/Lagos (UTC+1)
 
 
 def _next_recurrence_dt(current: datetime | None, rrule: str | None) -> datetime | None:
-    """Spawn the next due datetime for DAILY, WEEKLY, or MONTHLY recurrence rules."""
+    """Spawn the next due datetime for DAILY, WEEKDAY (BYDAY=MO..FR), WEEKLY, or MONTHLY recurrence rules."""
     if not rrule:
         return None
     rule = rrule.upper()
     base = current or datetime.now(_WAT)
+    if "MO,TU,WE,TH,FR" in rule or "WEEKDAY" in rule:
+        nxt = base + timedelta(days=1)
+        while nxt.weekday() >= 5:
+            nxt += timedelta(days=1)
+        return nxt
     if "DAILY" in rule:
         return base + timedelta(days=1)
     if "WEEKLY" in rule:
@@ -142,7 +147,7 @@ def parse_due_datetime(due_iso: str | None = None, due_text: str | None = None) 
                 pass
 
     if not explicit_day:
-        if "tomorrow" in low:
+        if "tomorrow" in low or "tmrw" in low:
             base = now + timedelta(days=1)
             explicit_day = True
         elif "today" in low or "tonight" in low:
