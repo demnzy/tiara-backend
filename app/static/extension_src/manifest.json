@@ -1,0 +1,55 @@
+{
+  "manifest_version": 3,
+  "name": "Tiara",
+  "version": "1.1.0",
+  "description": "Bring Tiara everywhere you browse: persistent Side Panel, page-aware Chief of Staff, Shadow DOM selection pill, and read-only WhatsApp Web reply copilot.",
+  "permissions": [
+    "sidePanel",
+    "activeTab",
+    "tabs",
+    "contextMenus",
+    "storage",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://t.autaenergy.com/*",
+    "http://*/*",
+    "https://*/*"
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "Open Tiara Side Panel (Alt+T)",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+T",
+        "mac": "Alt+T"
+      },
+      "description": "Open Tiara Side Panel"
+    }
+  }
+}

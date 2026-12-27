@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Tiara</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@400;500;600;700&family=Cormorant+Garamond:ital,wght@0,400;0,500;0,600;1,400&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;1,6..72,400&family=Space+Mono:wght@400;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <div id="app" class="tiara-backdrop">
+      <!-- Auth Gate -->
+      <section id="auth-view" class="auth-view hidden">
+        <div class="auth-card">
+          <div class="auth-crown">
+            <svg class="tiara-crown" viewBox="0 0 145 100" width="54" height="37" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+              <path d="M11.6 78 Q27.55 62 37.7 42 Q47.85 62 56.55 60 Q65.25 56 72.5 24 Q79.75 56 88.45 60 Q97.15 62 107.3 42 Q117.45 62 133.4 78" stroke="currentColor" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M20.3 86 Q72.5 72 124.7 86" stroke="currentColor" stroke-width="4.8" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M72.5 3 L77.7 11 L72.5 19 L67.3 11 Z" fill="currentColor"/>
+            </svg>
+          </div>
+          <h1 class="brand-title">Tiara</h1>
+          <p class="brand-sub">Your Chief of Staff, right beside every tab.</p>
+          <form id="login-form">
+            <label>
+              <span>Server URL</span>
+              <input id="server-url" type="url" value="https://t.autaenergy.com" required />
+            </label>
+            <label>
+              <span>Username</span>
+              <input id="username" type="text" placeholder="tobi" autocomplete="username" required />
+            </label>
+            <label>
+              <span>Password</span>
+              <input id="password" type="password" placeholder="••••••••" autocomplete="current-password" required />
+            </label>
+            <div id="auth-error" class="error-banner hidden"></div>
+            <button id="login-btn" type="submit" class="btn-primary full">Sign In</button>
+          </form>
+        </div>
+      </section>
+
+      <!-- Main Workspace -->
+      <section id="main-view" class="main-view hidden">
+        <header class="topbar">
+          <div class="topbar-left">
+            <svg class="tiara-crown" viewBox="0 0 145 100" width="28" height="19" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+              <path d="M11.6 78 Q27.55 62 37.7 42 Q47.85 62 56.55 60 Q65.25 56 72.5 24 Q79.75 56 88.45 60 Q97.15 62 107.3 42 Q117.45 62 133.4 78" stroke="currentColor" stroke-width="7.2" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M20.3 86 Q72.5 72 124.7 86" stroke="currentColor" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M72.5 3 L77.7 11 L72.5 19 L67.3 11 Z" fill="currentColor"/>
+            </svg>
+            <span class="topbar-title">Tiara</span>
+          </div>
+          <div class="topbar-right">
+            <button id="theme-toggle-btn" class="icon-btn" title="Switch light / dark theme" aria-label="Toggle theme">
+              <svg id="icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="4"></circle>
+                <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+              </svg>
+              <svg id="icon-moon" class="hidden" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+              </svg>
+            </button>
+            <button id="clear-chat-btn" class="icon-btn" title="New conversation" aria-label="New conversation">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path>
+                <path d="M3 3v5h5"></path>
+              </svg>
+            </button>
+            <button id="logout-btn" class="icon-btn" title="Sign out" aria-label="Sign out">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+                <polyline points="16 17 21 12 16 7"></polyline>
+                <line x1="21" y1="12" x2="9" y2="12"></line>
+              </svg>
+            </button>
+          </div>
+        </header>
+
+        <!-- Active Page Context Strip -->
+        <div class="context-bar">
+          <button id="context-toggle" class="context-pill active" title="Toggle reading active tab">
+            <span class="dot"></span>
+            <span id="context-label">Connecting to active tab…</span>
+          </button>
+          <button id="refresh-context-btn" class="icon-btn small" title="Refresh active tab context" aria-label="Refresh page context">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+              <path d="M3 3v5h5"></path>
+              <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path>
+              <path d="M16 16h5v5"></path>
+            </svg>
+          </button>
+        </div>
+
+        <!-- 1-Click Webpage Actions (Note, Task, Watch) -->
+        <div id="page-actions-bar" class="page-actions-bar hidden">
+          <button id="open-note-capture-btn" class="page-act-btn">+ Note</button>
+          <button id="open-task-capture-btn" class="page-act-btn">+ Task</button>
+          <button id="watch-page-btn" class="page-act-btn">Watch Page</button>
+        </div>
+
+        <!-- Inline Quick Capture Card (Note / Task from current webpage) -->
+        <div id="capture-drawer" class="capture-drawer hidden">
+          <div class="capture-head">
+            <span id="capture-title" class="capture-heading">Clip Note to Vault</span>
+            <button id="capture-close-btn" class="icon-btn small" title="Close">×</button>
+          </div>
+          <!-- Note Form -->
+          <form id="note-capture-form" class="capture-form hidden">
+            <input id="note-title-input" type="text" placeholder="Note title" required />
+            <textarea id="note-body-input" rows="4" placeholder="Note body (Markdown supported)…" required></textarea>
+            <input id="note-tags-input" type="text" placeholder="Tags (comma-separated, e.g. web, research)" />
+            <div class="capture-btns">
+              <button type="submit" class="chip-btn primary" id="save-note-submit">Save to Vault</button>
+              <button type="button" class="chip-btn" id="ai-summarize-note-btn">AI Summarize &amp; Save</button>
+            </div>
+          </form>
+          <!-- Task Form -->
+          <form id="task-capture-form" class="capture-form hidden">
+            <input id="task-title-input" type="text" placeholder="Task title" required />
+            <div class="capture-row">
+              <input id="task-due-input" type="text" placeholder="Due (e.g. tomorrow 5pm, Fri)" />
+              <select id="task-priority-input">
+                <option value="medium" selected>Medium</option>
+                <option value="high">High</option>
+                <option value="low">Low</option>
+              </select>
+            </div>
+            <textarea id="task-notes-input" rows="2" placeholder="Link or extra notes…"></textarea>
+            <div class="capture-btns">
+              <button type="submit" class="chip-btn primary" id="save-task-submit">Add Task</button>
+            </div>
+          </form>
+          <div id="capture-feedback" class="capture-feedback hidden"></div>
+        </div>
+
+        <!-- Contextual Site Copilot Bar (WhatsApp Web, Gmail, YouTube, LinkedIn, X) -->
+        <div id="site-copilot-bar" class="wa-bar hidden">
+          <div class="wa-bar-title">
+            <span id="site-copilot-title">Site Copilot</span>
+            <span class="wa-safe-tag">READ-ONLY</span>
+          </div>
+          <div id="site-copilot-actions" class="wa-actions"></div>
+        </div>
+
+        <!-- Chat Tab -->
+        <div id="chat-tab" class="tab-panel active">
+          <div id="messages" class="messages">
+            <div class="empty-state">
+              <div class="empty-crown">
+                <svg class="tiara-crown" viewBox="0 0 145 100" width="46" height="32" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                  <path d="M11.6 78 Q27.55 62 37.7 42 Q47.85 62 56.55 60 Q65.25 56 72.5 24 Q79.75 56 88.45 60 Q97.15 62 107.3 42 Q117.45 62 133.4 78" stroke="currentColor" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+                  <path d="M20.3 86 Q72.5 72 124.7 86" stroke="currentColor" stroke-width="4.8" stroke-linecap="round" stroke-linejoin="round"/>
+                  <path d="M72.5 3 L77.7 11 L72.5 19 L67.3 11 Z" fill="currentColor"/>
+                </svg>
+              </div>
+              <h2>Ready whenever you are.</h2>
+              <p>Highlight text on any page, clip notes &amp; tasks, or ask Tiara about the tab you're viewing.</p>
+              <div class="quick-chips">
+                <button class="chip-btn" data-quick="Summarize this page in 5 sharp bullet points">Summarize page</button>
+                <button class="chip-btn" data-quick="/briefing">Morning briefing</button>
+                <button class="chip-btn" data-quick="/tasks list">My tasks</button>
+                <button class="chip-btn" data-quick="/plan ">Draft a plan</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="slash-menu" class="slash-menu hidden"></div>
+
+          <!-- Floating inline Quote button for selections inside Tiara's replies -->
+          <button id="inline-quote-btn" class="inline-quote-btn hidden" type="button">
+            <span>❝ Quote</span>
+          </button>
+
+          <div class="composer-wrap">
+            <div id="chat-error" class="error-banner hidden"></div>
+            <div id="quote-tray" class="quote-tray hidden"></div>
+            <div class="composer">
+              <button id="mic-btn" class="mic-btn" title="Voice input (Whisper STT)" aria-label="Voice input">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"></path>
+                  <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+                  <line x1="12" y1="19" x2="12" y2="22"></line>
+                </svg>
+              </button>
+              <textarea
+                id="prompt-input"
+                rows="1"
+                placeholder="Ask Tiara or type / for Diadems…"
+              ></textarea>
+              <button id="send-btn" class="send-btn" title="Send (Enter)" aria-label="Send">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                  <line x1="12" y1="19" x2="12" y2="5"></line>
+                  <polyline points="5 12 12 5 19 12"></polyline>
+                </svg>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Inbox Tab -->
+        <div id="inbox-tab" class="tab-panel hidden">
+          <div class="inbox-header">
+            <span class="inbox-title">Inbox</span>
+            <button id="refresh-inbox-btn" class="chip-btn">Refresh</button>
+          </div>
+          <div id="inbox-list" class="inbox-list"></div>
+        </div>
+
+        <!-- Life Tab (Tasks & Vault Notes) -->
+        <div id="life-tab" class="tab-panel hidden">
+          <div class="inbox-header">
+            <span class="inbox-title">Life</span>
+            <div class="segmented" role="tablist">
+              <button class="seg-btn active" data-life="tasks">Tasks</button>
+              <button class="seg-btn" data-life="notes">Vault</button>
+            </div>
+          </div>
+
+          <!-- Tasks Subview -->
+          <div id="life-tasks-view" class="life-subview">
+            <form id="life-quick-task-form" class="life-inline-bar">
+              <input id="life-quick-task-input" type="text" placeholder="Quick add task…" required />
+              <button type="submit" class="chip-btn primary">Add</button>
+            </form>
+            <div id="life-tasks-list" class="inbox-list"></div>
+          </div>
+
+          <!-- Notes Subview -->
+          <div id="life-notes-view" class="life-subview hidden">
+            <div class="life-inline-bar">
+              <input id="life-notes-search" type="search" placeholder="Search Vault notes…" />
+              <button id="life-notes-refresh" class="chip-btn">↻</button>
+            </div>
+            <div id="life-notes-list" class="inbox-list"></div>
+            <div id="life-note-reader" class="note-reader hidden">
+              <div class="note-reader-head">
+                <button id="note-reader-back" class="chip-btn">← Back</button>
+                <button id="note-reader-copy" class="chip-btn">Copy</button>
+              </div>
+              <h3 id="note-reader-title" class="note-reader-title"></h3>
+              <div id="note-reader-tags" class="note-tags"></div>
+              <div id="note-reader-body" class="msg-body"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Floating Bottom Dock (1-to-1 with tiara-app) -->
+        <nav class="bottom-dock" aria-label="Navigation">
+          <button class="dock-btn active" data-tab="chat">
+            <svg class="tiara-crown" viewBox="0 0 145 100" width="22" height="15" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+              <path d="M11.6 78 Q27.55 62 37.7 42 Q47.85 62 56.55 60 Q65.25 56 72.5 24 Q79.75 56 88.45 60 Q97.15 62 107.3 42 Q117.45 62 133.4 78" stroke="currentColor" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M20.3 86 Q72.5 72 124.7 86" stroke="currentColor" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M72.5 3 L77.7 11 L72.5 19 L67.3 11 Z" fill="currentColor"/>
+            </svg>
+            <span>Chat</span>
+          </button>
+          <button class="dock-btn" data-tab="inbox">
+            <span class="dock-icon-wrap">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="22 12 16 12 14 15 10 15 8 12 2 12"></polyline>
+                <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"></path>
+              </svg>
+              <span id="inbox-badge" class="badge hidden">0</span>
+            </span>
+            <span>Inbox</span>
+          </button>
+          <button class="dock-btn" data-tab="life">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="12 2 2 7 12 12 22 7 12 2"></polygon>
+              <polyline points="2 17 12 22 22 17"></polyline>
+              <polyline points="2 12 12 17 22 12"></polyline>
+            </svg>
+            <span>Life</span>
+          </button>
+        </nav>
+      </section>
+    </div>
+
+    <script type="module" src="sidepanel.js"></script>
+  </body>
+</html>

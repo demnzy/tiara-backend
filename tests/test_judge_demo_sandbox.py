@@ -115,6 +115,20 @@ def test_judge_demo_ui_state_safety_and_parallel_dpo_flow(tmp_path: Path) -> Non
         qt = client.post("/v1/demo/channels/send-test", json={"session_id": sid, "channel": "whatsapp"}).json()
         assert qt["approval"]["tool_name"] == "send_personal_reply"
 
+        # 7b. Real Chrome Extension zip paired to session_id + Diadem toggle
+        import io as _io, zipfile as _zf
+        z_resp = client.get(f"/v1/demo/extension.zip?session_id={sid}")
+        assert z_resp.status_code == 200 and "zip" in z_resp.headers["content-type"]
+        with _zf.ZipFile(_io.BytesIO(z_resp.content)) as zf:
+            names = zf.namelist()
+            assert "tiara-extension-sandbox/manifest.json" in names
+            assert "tiara-extension-sandbox/demo_config.json" in names
+            cfg = json.loads(zf.read("tiara-extension-sandbox/demo_config.json").decode())
+            assert cfg["demoMode"] is True and cfg["sessionId"] == sid
+
+        tog = client.post("/v1/demo/diadems/sourcing/toggle", json={"session_id": sid, "enabled": False}).json()
+        assert tog["diadem"]["enabled"] is False
+
         # 8. Clean reset
         rst = client.post("/v1/demo/reset", json={"session_id": sid}).json()
         assert len(rst["approvals"]) == 0 and len(rst["lessons"]) == 2

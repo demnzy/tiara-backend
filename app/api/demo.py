@@ -14,6 +14,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import difflib
 from email.message import EmailMessage
+import io
 import json
 from pathlib import Path
 import re
@@ -21,11 +22,12 @@ import secrets
 import smtplib
 import time
 import uuid
+import zipfile
 from typing import Any
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from app.config import get_settings
@@ -39,6 +41,7 @@ demo_router = APIRouter()
 
 _WAT = timezone(timedelta(hours=1))
 _DEMO_WEB_DIR = Path(__file__).resolve().parent.parent / "static" / "demo_web"
+_EXT_SRC_DIR = Path(__file__).resolve().parent.parent / "static" / "extension_src"
 
 _SESSIONS: dict[str, dict[str, Any]] = {}
 _IP_HITS: dict[str, list[float]] = {}
@@ -576,6 +579,29 @@ def resolve_demo_static_file(path: str) -> Path | None:
 @demo_router.get("/demo")
 async def serve_demo_route():
     return await serve_demo_ui()
+
+
+@demo_router.get("/v1/demo/extension.zip")
+async def download_demo_extension_zip(request: Request, session_id: str | None = None):
+    """Stream the REAL Tiara Chrome Extension pre-configured for zero-login Sandbox Mode paired to `session_id`."""
+    if not _EXT_SRC_DIR.exists():
+        raise HTTPException(status_code=404, detail="Extension bundle not found on server.")
+    sid, _ = _get_session(session_id)
+    scheme = request.headers.get("x-forwarded-proto") or request.url.scheme or "https"
+    host = request.headers.get("host") or "demo.tiara-ai.xyz"
+    server_url = f"{scheme}://{host}"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for p in sorted(_EXT_SRC_DIR.rglob("*")):
+            if p.is_file() and p.name != "demo_config.json":
+                zf.write(p, arcname=f"tiara-extension-sandbox/{p.relative_to(_EXT_SRC_DIR).as_posix()}")
+        cfg = json.dumps({"demoMode": True, "serverUrl": server_url, "sessionId": sid}, indent=2)
+        zf.writestr("tiara-extension-sandbox/demo_config.json", cfg)
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="tiara-extension-sandbox.zip"'},
+    )
 
 
 @demo_router.get("/v1/demo/state")
