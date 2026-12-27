@@ -121,6 +121,7 @@ def _new_sandbox_state() -> dict[str, Any]:
             }
         ],
         "pending_followup": None,
+        "diadems": _demo_diadems_catalog(),
         "channels": {
             "whatsapp_enabled": False,
             "whatsapp_number": "",
@@ -538,7 +539,7 @@ def _public_snapshot(sid: str, state: dict[str, Any]) -> dict[str, Any]:
         "approvals": state["approvals"],
         "lessons": state["lessons"],
         "dpo_pairs": state["dpo_pairs"],
-        "diadems": _demo_diadems_catalog(),
+        "diadems": state.get("diadems") or _demo_diadems_catalog(),
         "channels": state["channels"],
         "live_capabilities": {
             "whatsapp_ready": bool((settings.demo_waha_url or "").strip()),
@@ -709,6 +710,21 @@ async def demo_simulate_inbound(body: DemoSimulateInboundRequest, request: Reque
     }
     state["approvals"].insert(0, card)
     return {"mode": "draft_queued", "approval": card, "state": _public_snapshot(sid, state)}
+
+
+class DemoDiademToggleRequest(BaseModel):
+    session_id: str
+    enabled: bool
+
+
+@demo_router.post("/v1/demo/diadems/{name}/toggle")
+async def demo_toggle_diadem(name: str, body: DemoDiademToggleRequest):
+    sid, state = _get_session(body.session_id)
+    for d in state.get("diadems", []):
+        if d["name"] == name:
+            d["enabled"] = bool(body.enabled)
+            return {"diadem": d, "state": _public_snapshot(sid, state)}
+    raise HTTPException(status_code=404, detail=f"Diadem '{name}' not found.")
 
 
 @demo_router.post("/v1/demo/channels")
