@@ -104,7 +104,18 @@ def test_judge_demo_ui_state_safety_and_parallel_dpo_flow(tmp_path: Path) -> Non
         assert any(e.get("type") == "trace" and e.get("kind") == "learning" for e in ev_cor)
         assert len(ev_cor[-1]["state"]["lessons"]) >= 3
 
-        # 7. Clean reset
+        # 7. Configurable WhatsApp/Email live channels + send-test queue
+        ch = client.post(
+            "/v1/demo/channels",
+            json={"session_id": sid, "whatsapp_enabled": True, "whatsapp_number": "+2348011112222", "whatsapp_cap": 2, "email_enabled": True, "email_address": "judge@example.com", "email_cap": 4},
+        ).json()
+        assert ch["channels"]["whatsapp_enabled"] is True and ch["channels"]["whatsapp_cap"] == 2
+        assert ch["channels"]["email_enabled"] is True and ch["channels"]["email_cap"] == 4
+
+        qt = client.post("/v1/demo/channels/send-test", json={"session_id": sid, "channel": "whatsapp"}).json()
+        assert qt["approval"]["tool_name"] == "send_personal_reply"
+
+        # 8. Clean reset
         rst = client.post("/v1/demo/reset", json={"session_id": sid}).json()
         assert len(rst["approvals"]) == 0 and len(rst["lessons"]) == 2
 
@@ -132,10 +143,13 @@ def test_public_demo_domain_host_isolation_blocks_all_private_routes(tmp_path: P
 
     with TestClient(app) as client:
         pub = {"Host": "tiara.example.com"}
-        # Public root `/` serves real compiled Flutter Web app (`flutter_bootstrap.js`)
+        # Public root `/` serves compiled Svelte Vite app
         r_root = client.get("/", headers=pub)
-        assert r_root.status_code == 200 and "Project Tiara" in r_root.text and "flutter_bootstrap.js" in r_root.text
-        assert client.get("/flutter_bootstrap.js", headers=pub).status_code == 200
+        assert r_root.status_code == 200 and "Project Tiara" in r_root.text and "/assets/index-" in r_root.text
+        import re as _re
+        m_js = _re.search(r'src="(/assets/[^"]+\.js)"', r_root.text)
+        assert m_js is not None
+        assert client.get(m_js.group(1), headers=pub).status_code == 200
         assert client.get("/health", headers=pub).status_code == 200
         assert client.get("/v1/demo/state", headers=pub).status_code == 200
 

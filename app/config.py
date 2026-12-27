@@ -86,6 +86,18 @@ class Settings(BaseSettings):
     public_demo_hosts: str = "demo.tiara-ai.xyz"
     demo_only_mode: bool = False
 
+    # Dedicated Judge Demo Live Delivery Channels (strictly separate from owner personal WhatsApp/Email)
+    demo_waha_url: str = ""
+    demo_waha_api_key: str = ""
+    demo_waha_session: str = "default"
+    demo_waha_max_per_ip: int = 5
+    demo_smtp_host: str = ""
+    demo_smtp_port: int = 587
+    demo_smtp_username: str = ""
+    demo_smtp_password: str = ""
+    demo_smtp_from: str = ""
+    demo_email_max_per_ip: int = 5
+
     @property
     def builtin_diadems_dir(self) -> Path:
         return Path(__file__).resolve().parent / "diadems" / "builtin"

@@ -13,10 +13,12 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 import difflib
+from email.message import EmailMessage
 import json
 from pathlib import Path
 import re
 import secrets
+import smtplib
 import time
 import uuid
 from typing import Any
@@ -26,6 +28,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 
+from app.config import get_settings
 from app.diadems.builtin.sourcing.plugin import _ddg_search_sync, _extract_clean_text
 from app.diadems.builtin.utils.plugin import safe_eval_math
 from app.learning.evaluator import audit_turn_deterministically, detect_implicit_correction
@@ -39,6 +42,8 @@ _DEMO_WEB_DIR = Path(__file__).resolve().parent.parent / "static" / "demo_web"
 
 _SESSIONS: dict[str, dict[str, Any]] = {}
 _IP_HITS: dict[str, list[float]] = {}
+_IP_WAHA_SENDS: dict[str, list[float]] = {}
+_IP_EMAIL_SENDS: dict[str, list[float]] = {}
 _MAX_HITS_PER_HOUR = 40
 
 _PROMPT_INJECTION_RE = re.compile(
@@ -116,6 +121,16 @@ def _new_sandbox_state() -> dict[str, Any]:
             }
         ],
         "pending_followup": None,
+        "channels": {
+            "whatsapp_enabled": False,
+            "whatsapp_number": "",
+            "whatsapp_cap": 3,
+            "whatsapp_sent": 0,
+            "email_enabled": False,
+            "email_address": "",
+            "email_cap": 3,
+            "email_sent": 0,
+        },
     }
 
 
@@ -197,6 +212,94 @@ class DemoFactUpsertRequest(BaseModel):
     topic_key: str
     category: str = "personal"
     content: str
+
+
+class DemoChannelsUpdateRequest(BaseModel):
+    session_id: str
+    whatsapp_enabled: bool | None = None
+    whatsapp_number: str | None = None
+    whatsapp_cap: int | None = None
+    email_enabled: bool | None = None
+    email_address: str | None = None
+    email_cap: int | None = None
+
+
+class DemoChannelTestRequest(BaseModel):
+    session_id: str
+    channel: str  # whatsapp | email
+    message: str = ""
+
+
+def _normalize_phone_digits(raw: str) -> str:
+    digits = re.sub(r"\D+", "", raw or "")
+    if digits.startswith("0") and len(digits) == 11:
+        digits = "234" + digits[1:]
+    return digits
+
+
+def _ip_daily_ok(bucket: dict[str, list[float]], ip: str, limit: int) -> bool:
+    now = time.monotonic()
+    hits = [t for t in bucket.get(ip, []) if (now - t) < 86400]
+    bucket[ip] = hits
+    return len(hits) < limit
+
+
+def _record_ip_daily(bucket: dict[str, list[float]], ip: str) -> None:
+    now = time.monotonic()
+    hits = [t for t in bucket.get(ip, []) if (now - t) < 86400]
+    hits.append(now)
+    bucket[ip] = hits
+
+
+async def _send_demo_waha(phone_digits: str, text: str) -> tuple[bool, str]:
+    settings = get_settings()
+    base = (settings.demo_waha_url or "").strip().rstrip("/")
+    if not base:
+        return False, "Sandbox mode (set DEMO_WAHA_URL in Coolify for live WhatsApp delivery)."
+    headers = {"Content-Type": "application/json"}
+    if settings.demo_waha_api_key:
+        headers["X-Api-Key"] = settings.demo_waha_api_key
+    payload = {
+        "session": settings.demo_waha_session or "default",
+        "chatId": f"{phone_digits}@c.us",
+        "text": text,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            r = await client.post(f"{base}/api/sendText", json=payload, headers=headers)
+            if r.status_code in (200, 201):
+                return True, f"Delivered to +{phone_digits} via WAHA."
+            return False, f"WAHA returned HTTP {r.status_code}."
+    except Exception as exc:
+        return False, f"WAHA delivery error: {exc}"
+
+
+def _send_demo_smtp_sync(to_addr: str, subject: str, body: str) -> tuple[bool, str]:
+    settings = get_settings()
+    host = (settings.demo_smtp_host or "").strip()
+    if not host:
+        return False, "Sandbox mode (set DEMO_SMTP_HOST in Coolify for live email delivery)."
+    from_addr = (settings.demo_smtp_from or settings.demo_smtp_username or "tiara@tiara-ai.xyz").strip()
+    msg = EmailMessage()
+    msg["From"] = from_addr
+    msg["To"] = to_addr
+    msg["Subject"] = subject
+    msg.set_content(body)
+    try:
+        if settings.demo_smtp_port == 465:
+            with smtplib.SMTP_SSL(host, settings.demo_smtp_port, timeout=15) as srv:
+                if settings.demo_smtp_username and settings.demo_smtp_password:
+                    srv.login(settings.demo_smtp_username, settings.demo_smtp_password)
+                srv.send_message(msg)
+        else:
+            with smtplib.SMTP(host, settings.demo_smtp_port, timeout=15) as srv:
+                srv.starttls()
+                if settings.demo_smtp_username and settings.demo_smtp_password:
+                    srv.login(settings.demo_smtp_username, settings.demo_smtp_password)
+                srv.send_message(msg)
+        return True, f"Delivered to {to_addr} via SMTP."
+    except Exception as exc:
+        return False, f"SMTP error: {exc}"
 
 
 _SANDBOX_CATALOG = """- tasks_calendar.list_tasks() [READ]: List pending tasks with IDs, priorities, and due dates.
@@ -423,6 +526,7 @@ async def _execute_sandbox_tool(
 
 
 def _public_snapshot(sid: str, state: dict[str, Any]) -> dict[str, Any]:
+    settings = get_settings()
     return {
         "session_id": sid,
         "tasks": state["tasks"],
@@ -435,6 +539,11 @@ def _public_snapshot(sid: str, state: dict[str, Any]) -> dict[str, Any]:
         "lessons": state["lessons"],
         "dpo_pairs": state["dpo_pairs"],
         "diadems": _demo_diadems_catalog(),
+        "channels": state["channels"],
+        "live_capabilities": {
+            "whatsapp_ready": bool((settings.demo_waha_url or "").strip()),
+            "email_ready": bool((settings.demo_smtp_host or "").strip()),
+        },
     }
 
 
@@ -602,15 +711,76 @@ async def demo_simulate_inbound(body: DemoSimulateInboundRequest, request: Reque
     return {"mode": "draft_queued", "approval": card, "state": _public_snapshot(sid, state)}
 
 
+@demo_router.post("/v1/demo/channels")
+async def demo_update_channels(body: DemoChannelsUpdateRequest):
+    sid, state = _get_session(body.session_id)
+    ch = state["channels"]
+    if body.whatsapp_enabled is not None:
+        ch["whatsapp_enabled"] = bool(body.whatsapp_enabled)
+    if body.whatsapp_number is not None:
+        ch["whatsapp_number"] = body.whatsapp_number.strip()[:24]
+    if body.whatsapp_cap is not None:
+        ch["whatsapp_cap"] = max(1, min(5, int(body.whatsapp_cap)))
+    if body.email_enabled is not None:
+        ch["email_enabled"] = bool(body.email_enabled)
+    if body.email_address is not None:
+        ch["email_address"] = body.email_address.strip()[:120]
+    if body.email_cap is not None:
+        ch["email_cap"] = max(1, min(5, int(body.email_cap)))
+    return {"channels": ch, "state": _public_snapshot(sid, state)}
+
+
+@demo_router.post("/v1/demo/channels/send-test")
+async def demo_queue_channel_test(body: DemoChannelTestRequest):
+    sid, state = _get_session(body.session_id)
+    ch = state["channels"]
+    is_email = body.channel.strip().lower() == "email"
+    code = secrets.token_hex(3).upper()
+    if is_email:
+        target = ch.get("email_address") or "you@example.com"
+        text = body.message.strip() or "Quick check-in from Tiara — your approval policy and send cap are live."
+        card = {
+            "id": str(uuid.uuid4()),
+            "short_code": code,
+            "diadem_name": "email",
+            "tool_name": "send_email",
+            "draft_text": f"To: {target}\nSubject: Hello from Project Tiara\n\n{text}",
+            "args": {"to": target, "subject": "Hello from Project Tiara", "text": text},
+            "risk_tier": "draft_approve",
+            "reason": f"Queued for approval before sending to {target}.",
+            "confidence": 0.96,
+            "status": "pending",
+        }
+    else:
+        target = ch.get("whatsapp_number") or "+234..."
+        text = body.message.strip() or "Hey — this is Tiara. Your approval gate and send cap just fired live."
+        card = {
+            "id": str(uuid.uuid4()),
+            "short_code": code,
+            "diadem_name": "waha_whatsapp",
+            "tool_name": "send_personal_reply",
+            "draft_text": f"WhatsApp to {target}:\n\n{text}",
+            "args": {"contact_name": target, "text": text},
+            "risk_tier": "escalate",
+            "reason": f"Escalation-First draft to {target}. Approve in Inbox to deliver.",
+            "confidence": 0.96,
+            "status": "pending",
+        }
+    state["approvals"].insert(0, card)
+    return {"approval": card, "state": _public_snapshot(sid, state)}
+
+
 @demo_router.post("/v1/demo/approvals/{short_code}/resolve")
-async def resolve_demo_approval(short_code: str, body: DemoApprovalResolveRequest):
+async def resolve_demo_approval(short_code: str, body: DemoApprovalResolveRequest, request: Request):
+    ip = request.client.host if request.client else "unknown"
+    settings = get_settings()
     sid, state = _get_session(body.session_id)
     card = next((a for a in state["approvals"] if a["short_code"].upper() == short_code.upper()), None)
     if card is None:
         raise HTTPException(status_code=404, detail=f"Approval {short_code} not found.")
     if body.action == "reject":
         card["status"] = "rejected"
-        return {"status": "rejected", "dpo_logged": False, "state": _public_snapshot(sid, state)}
+        return {"status": "rejected", "dpo_logged": False, "delivered_live": False, "delivery_note": "Rejected.", "state": _public_snapshot(sid, state)}
     dpo_logged = False
     if body.action == "edit" and body.edited_text and body.edited_text.strip() != card["draft_text"].strip():
         state["dpo_pairs"].insert(
@@ -627,9 +797,62 @@ async def resolve_demo_approval(short_code: str, body: DemoApprovalResolveReques
         dpo_logged = True
     else:
         card["status"] = "approved"
+
+    delivered_live = False
+    delivery_note = "Approved in sandbox."
+    ch = state["channels"]
+
+    # Extract clean message body for live delivery
+    raw_body = card["draft_text"]
+    if "\n\n" in raw_body:
+        clean_body = raw_body.split("\n\n", 1)[1].strip()
+    else:
+        clean_body = raw_body.strip()
+
+    if card["tool_name"] == "send_personal_reply" and ch.get("whatsapp_enabled"):
+        digits = _normalize_phone_digits(ch.get("whatsapp_number", ""))
+        if not digits or len(digits) < 9:
+            delivery_note = "Add a valid WhatsApp number in Channels to deliver live."
+        elif ch["whatsapp_sent"] >= ch["whatsapp_cap"]:
+            delivery_note = f"WhatsApp cap reached ({ch['whatsapp_sent']}/{ch['whatsapp_cap']}). Raise cap to send more."
+        elif not _ip_daily_ok(_IP_WAHA_SENDS, ip, settings.demo_waha_max_per_ip):
+            delivery_note = "Daily IP limit reached for live WhatsApp sends."
+        else:
+            ok, note = await _send_demo_waha(digits, clean_body)
+            delivery_note = note
+            if ok:
+                delivered_live = True
+                ch["whatsapp_sent"] += 1
+                _record_ip_daily(_IP_WAHA_SENDS, ip)
+    elif card["tool_name"] == "send_email" and ch.get("email_enabled"):
+        addr = (ch.get("email_address") or "").strip()
+        if "@" not in addr:
+            delivery_note = "Add a valid email in Channels to deliver live."
+        elif ch["email_sent"] >= ch["email_cap"]:
+            delivery_note = f"Email cap reached ({ch['email_sent']}/{ch['email_cap']}). Raise cap to send more."
+        elif not _ip_daily_ok(_IP_EMAIL_SENDS, ip, settings.demo_email_max_per_ip):
+            delivery_note = "Daily IP limit reached for live emails."
+        else:
+            subj = card.get("args", {}).get("subject") or "Project Tiara"
+            ok, note = await asyncio.to_thread(_send_demo_smtp_sync, addr, subj, clean_body)
+            delivery_note = note
+            if ok:
+                delivered_live = True
+                ch["email_sent"] += 1
+                _record_ip_daily(_IP_EMAIL_SENDS, ip)
+
+    card["delivery_note"] = delivery_note
+    card["delivered_live"] = delivered_live
+
     if card["tool_name"] == "create_event":
         state["events"].insert(0, {"id": f"ev-{secrets.token_hex(2)}", "summary": card["args"]["summary"], "start_display": card["args"]["start_display"], "window": "afternoon"})
-    return {"status": card["status"], "dpo_logged": dpo_logged, "state": _public_snapshot(sid, state)}
+    return {
+        "status": card["status"],
+        "dpo_logged": dpo_logged,
+        "delivered_live": delivered_live,
+        "delivery_note": delivery_note,
+        "state": _public_snapshot(sid, state),
+    }
 
 
 @demo_router.post("/v1/demo/chat/stream")
