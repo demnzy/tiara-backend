@@ -7,9 +7,9 @@ from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 
-from app.api.demo import demo_router, serve_demo_ui
+from app.api.demo import demo_router, resolve_demo_static_file, serve_demo_ui
 from app.api.routes import router as v1_router
 from app.config import Settings, get_settings
 from app.db.session import get_session_factory, init_db
@@ -80,10 +80,17 @@ def create_app(
         is_public_face = cfg.demo_only_mode or (bool(public_hosts) and host in public_hosts)
         if is_public_face:
             path = request.url.path
-            if path == "/":
+            if path in ("/", "/demo"):
                 return await serve_demo_ui()
-            if path not in ("/demo", "/health") and not path.startswith("/v1/demo/"):
-                return JSONResponse({"detail": "Not Found"}, status_code=404)
+            if path == "/health" or path.startswith("/v1/demo/"):
+                return await call_next(request)
+            # Serve compiled Flutter Web static assets (`main.dart.js`, `assets/*`, `canvaskit/*`, etc.)
+            # while strictly blocking ALL private `/v1/*`, `/docs`, `/openapi.json` routes with 404!
+            if not path.startswith("/v1/") and path not in ("/docs", "/redoc", "/openapi.json"):
+                static_file = resolve_demo_static_file(path)
+                if static_file is not None:
+                    return FileResponse(static_file)
+            return JSONResponse({"detail": "Not Found"}, status_code=404)
         return await call_next(request)
 
     if settings is not None:

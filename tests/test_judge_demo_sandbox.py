@@ -132,9 +132,10 @@ def test_public_demo_domain_host_isolation_blocks_all_private_routes(tmp_path: P
 
     with TestClient(app) as client:
         pub = {"Host": "tiara.example.com"}
-        # Public root `/` serves Demo UI directly
+        # Public root `/` serves real compiled Flutter Web app (`flutter_bootstrap.js`)
         r_root = client.get("/", headers=pub)
-        assert r_root.status_code == 200 and "Project Tiara" in r_root.text
+        assert r_root.status_code == 200 and "Project Tiara" in r_root.text and "flutter_bootstrap.js" in r_root.text
+        assert client.get("/flutter_bootstrap.js", headers=pub).status_code == 200
         assert client.get("/health", headers=pub).status_code == 200
         assert client.get("/v1/demo/state", headers=pub).status_code == 200
 
