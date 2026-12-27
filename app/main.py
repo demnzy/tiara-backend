@@ -8,6 +8,7 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.demo import demo_router
 from app.api.routes import router as v1_router
 from app.config import Settings, get_settings
 from app.db.session import get_session_factory, init_db
@@ -61,6 +62,7 @@ def create_app(
     if settings is not None:
         app.dependency_overrides[get_settings] = lambda: cfg
     app.include_router(v1_router)
+    app.include_router(demo_router)
 
     @app.get("/health")
     async def health():
