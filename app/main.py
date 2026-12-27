@@ -5,10 +5,11 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
-from app.api.demo import demo_router
+from app.api.demo import demo_router, serve_demo_ui
 from app.api.routes import router as v1_router
 from app.config import Settings, get_settings
 from app.db.session import get_session_factory, init_db
@@ -51,7 +52,20 @@ def create_app(
             await app.state.memory.seed_from_files(db, facts_path=facts_p, tiers_path=tiers_p)
         yield
 
-    app = FastAPI(title=cfg.app_name, version="0.1.0", lifespan=lifespan)
+    public_hosts = {
+        h.strip().lower().split(":", 1)[0]
+        for h in (cfg.public_demo_hosts or "").split(",")
+        if h.strip()
+    }
+
+    app = FastAPI(
+        title=cfg.app_name,
+        version="0.1.0",
+        lifespan=lifespan,
+        docs_url=None if cfg.demo_only_mode else "/docs",
+        redoc_url=None if cfg.demo_only_mode else "/redoc",
+        openapi_url=None if cfg.demo_only_mode else "/openapi.json",
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -59,9 +73,23 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def public_demo_isolation_middleware(request: Request, call_next):
+        host = (request.headers.get("host") or "").split(":", 1)[0].strip().lower()
+        is_public_face = cfg.demo_only_mode or (bool(public_hosts) and host in public_hosts)
+        if is_public_face:
+            path = request.url.path
+            if path == "/":
+                return await serve_demo_ui()
+            if path not in ("/demo", "/health") and not path.startswith("/v1/demo/"):
+                return JSONResponse({"detail": "Not Found"}, status_code=404)
+        return await call_next(request)
+
     if settings is not None:
         app.dependency_overrides[get_settings] = lambda: cfg
-    app.include_router(v1_router)
+    if not cfg.demo_only_mode:
+        app.include_router(v1_router)
     app.include_router(demo_router)
 
     @app.get("/health")

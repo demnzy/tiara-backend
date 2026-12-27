@@ -107,3 +107,43 @@ def test_judge_demo_ui_state_safety_and_parallel_dpo_flow(tmp_path: Path) -> Non
         # 7. Clean reset
         rst = client.post("/v1/demo/reset", json={"session_id": sid}).json()
         assert len(rst["approvals"]) == 0 and len(rst["lessons"]) == 2
+
+
+def test_public_demo_domain_host_isolation_blocks_all_private_routes(tmp_path: Path) -> None:
+    """When `PUBLIC_DEMO_HOSTS` matches the incoming `Host` header:
+    - `GET /` serves the public Glass-Box Demo directly
+    - `/v1/demo/*` and `/health` work normally
+    - ALL private routes (`/v1/auth/login`, `/v1/tasks`, `/v1/chat/stream`, `/docs`, `/openapi.json`) return 404!
+    - Meanwhile, the private host (`t.autaenergy.com`) still accesses `/v1/auth/login` normally."""
+    from app.config import Settings
+    from app.db.session import reset_db_engine
+    from app.main import create_app
+
+    db_file = tmp_path / "host_iso.db"
+    settings = Settings(
+        database_url=f"sqlite+aiosqlite:///{db_file.as_posix()}",
+        owner_username="tobi",
+        owner_password="secret",
+        jwt_secret_key="test-secret-key-32bytes-minimum!!",
+        public_demo_hosts="tiara.example.com,www.tiara.example.com",
+    )
+    reset_db_engine(settings.database_url)
+    app = create_app(settings=settings)
+
+    with TestClient(app) as client:
+        pub = {"Host": "tiara.example.com"}
+        # Public root `/` serves Demo UI directly
+        r_root = client.get("/", headers=pub)
+        assert r_root.status_code == 200 and "Project Tiara" in r_root.text
+        assert client.get("/health", headers=pub).status_code == 200
+        assert client.get("/v1/demo/state", headers=pub).status_code == 200
+
+        # ALL private endpoints MUST return 404 on the public domain
+        for blocked in ("/v1/auth/login", "/v1/tasks", "/v1/notes", "/v1/chat/stream", "/v1/learning/stats", "/docs", "/openapi.json"):
+            assert client.get(blocked, headers=pub).status_code == 404, f"{blocked} leaked on public demo host!"
+
+        # Private host (`t.autaenergy.com`) still works normally!
+        priv = {"Host": "t.autaenergy.com"}
+        r_login = client.post("/v1/auth/login", json={"username": "tobi", "password": "secret"}, headers=priv)
+        assert r_login.status_code == 200 and "access_token" in r_login.json()
+
