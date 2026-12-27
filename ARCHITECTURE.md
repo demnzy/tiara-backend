@@ -101,7 +101,7 @@ sequenceDiagram
 
 ## 4. Judge Live Demo Instructions
 
-1. Open **`https://t.autaenergy.com/demo`** (zero login required; 100% isolated from private data).
+1. Open **`https://demo.tiara-ai.xyz`** (zero login required; 100% isolated from private data).
 2. Click any of the 6 preset showcase chips (or type your own multi-step request) and watch the **Glass-Box Inspector** on the right:
    - **Live Trace:** Watch parallel tool batches, Read-Before-Write guards, and `0ms` safety blocks fire live.
    - **Approvals & DPO:** Edit a queued WhatsApp/Calendar draft and click **Edit & Approve (Log DPO)** to watch a live DPO pair get captured.

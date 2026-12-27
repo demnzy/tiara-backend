@@ -83,7 +83,7 @@ class Settings(BaseSettings):
     seed_contacts_tiers_path: str = ""
 
     # Public Domain Demo Isolation (comma-separated hostnames that ONLY expose `/` + `/demo` + `/v1/demo/*`)
-    public_demo_hosts: str = ""
+    public_demo_hosts: str = "demo.tiara-ai.xyz"
     demo_only_mode: bool = False
 
     @property
