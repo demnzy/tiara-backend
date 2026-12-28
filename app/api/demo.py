@@ -1028,13 +1028,16 @@ async def demo_chat_stream(body: DemoChatRequest, request: Request):
 
         # 5. Multi-Step Parallel + Sequential ReAct Loop (Real local `tiara-agent`!)
         scratchpad: list[str] = []
-        if state.get("pending_followup"):
-            pf = state["pending_followup"]
+        # Never let a stale pending_followup hijack a fresh /command or a different surface
+        pf = state.get("pending_followup")
+        is_fresh_slash = cleaned.startswith("/")
+        if pf and not is_fresh_slash and (time.monotonic() - float(pf.get("ts", 0))) < 300:
             scratchpad.extend(pf.get("scratchpad") or [])
             scratchpad.append(f"[USER_ANSWER to \"{pf.get('question', '')}\"]: {cleaned}")
             effective_goal = pf.get("goal") or cleaned
             state["pending_followup"] = None
         else:
+            state["pending_followup"] = None
             effective_goal = cleaned
 
         facts_block = "\n".join(f"- {f['topic_key']}: {f['content']}" for f in state["facts"][:6])
@@ -1042,16 +1045,16 @@ async def demo_chat_stream(body: DemoChatRequest, request: Request):
         now_wat = datetime.now(_WAT).strftime("%A, %b %d, %Y · %I:%M %p WAT").replace(" 0", " ")
         sys_p = (
             f"You are Tiara, an autonomous AI Chief of Staff running in Multi-Step Parallel+Sequential ReAct Mode.\n"
-            f"Current datetime: {now_wat} (Minna, Nigeria · WAT).\n"
+            f"Current datetime: {now_wat}.\n"
             "RULES:\n"
             "1. For independent reads (e.g. calendar + emails + tasks), call them IN PARALLEL in ONE step via `{\"action\": \"tools\", \"calls\": [...]}`.\n"
-            "2. ALWAYS run `waha_whatsapp.search_contacts` BEFORE `waha_whatsapp.send_personal_reply`. If no exact match, call `ask_user` with the top candidates.\n"
+            "2. For WhatsApp: if given a NAME (like 'mayaa'), run `waha_whatsapp.search_contacts` first and call `ask_user` if ambiguous. If given a PHONE NUMBER (like +2348021493607), skip `search_contacts`: if the message text is missing, call `ask_user` asking what message to send; if both number and message are given, call `waha_whatsapp.send_personal_reply` directly with `chat_id: '<digits>@c.us'`.\n"
             "3. For URLs, call `notetaker.ingest_url_to_note`; for live weather/FX/news, call `sourcing.web_search`; for math/dates, call `utils.calculate` / `utils.date_info`.\n"
             "4. NEVER claim an action was taken unless you actually called the tool.\n"
             "5. Output ONLY ONE valid JSON object:\n"
             '   - Single tool:    {"action": "tool", "tool": "<diadem>.<tool>", "args": {...}, "thought": "<short reason>"}\n'
             '   - Parallel tools: {"action": "tools", "calls": [{"tool": "<d>.<t>", "args": {...}}, ...], "thought": "<short reason>"}\n'
-            '   - Ask user:       {"action": "ask_user", "question": "<question>", "options": ["(Recommended) ...", "..."], "focus_dimension": "<label>"}\n'
+            '   - Ask user:       {"action": "ask_user", "question": "<clear question>", "options": ["<concrete option 1>", "<concrete option 2>"], "focus_dimension": "<label>"}\n'
             '   - Final reply:    {"action": "respond", "reply": "<concise grounded answer>"}\n'
             f"\nAVAILABLE TOOLS:\n{_SANDBOX_CATALOG}\n"
             f"\n[MEMORY_FACTS]\n{facts_block}\n"
@@ -1093,8 +1096,13 @@ async def demo_chat_stream(body: DemoChatRequest, request: Request):
 
             if act == "ask_user":
                 q = str(decision.get("question") or "Could you clarify?").strip()
-                opts = list(decision.get("options") or [])[:5]
-                state["pending_followup"] = {"goal": effective_goal, "question": q, "scratchpad": scratchpad}
+                raw_opts = list(decision.get("options") or [])
+                opts = [
+                    str(o).strip()
+                    for o in raw_opts
+                    if str(o).strip() and str(o).strip() not in ("...", "…", "<option>", "<concrete option 1>", "<concrete option 2>")
+                ][:5]
+                state["pending_followup"] = {"goal": effective_goal, "question": q, "scratchpad": scratchpad, "ts": time.monotonic()}
                 followup_card = {
                     "session_id": f"demo-fu-{secrets.token_hex(3)}",
                     "question": q,
