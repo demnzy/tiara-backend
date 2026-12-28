@@ -56,8 +56,26 @@ def _ddg_search_sync(query: str, max_results: int = 5) -> list[dict[str, str]]:
 
     # 1b. Real-time Weather (100% free, zero API key: wttr.in primary + Open-Meteo fallback)
     if re.search(r"\b(weather|temperature|forecast|rain|raining)\b", q_low):
-        m_city = re.search(r"(?i)\b(?:weather|temperature|forecast)\s+(?:in|for|at)\s+([a-z\s,]{2,40}?)(?:\s+(?:right\s+now|today|now))?[?.!]*$", query.strip())
-        city = (m_city.group(1).strip().strip(",.") if m_city else "Minna,Nigeria")
+        q_clean = re.sub(r"[?.!]+$", "", query.strip())
+        m_city = re.search(
+            r"(?i)\b(?:weather|temperature|forecast)\s+(?:in|for|at|of)\s+([a-z][a-z\s,.-]{1,40}?)(?:\s+(?:right\s+now|today|now|currently))?$",
+            q_clean,
+        )
+        if not m_city:
+            # Handle "<City> weather" (e.g. "London weather", "New York temperature today")
+            m_city = re.search(
+                r"(?i)^(?:check\s+|what(?:'s|\s+is)\s+)?(?:the\s+|current\s+|live\s+)?([a-z][a-z\s,.-]{1,36}?)\s+(?:weather|temperature|forecast)\b",
+                q_clean,
+            )
+        if not m_city:
+            # Handle "weather <City>" (e.g. "weather London")
+            m_city = re.search(
+                r"(?i)\b(?:weather|temperature|forecast)\s+([a-z][a-z\s,.-]{1,36}?)(?:\s+(?:right\s+now|today|now|currently))?$",
+                q_clean,
+            )
+        raw_city = m_city.group(1).strip().strip(",.") if m_city else ""
+        raw_city = re.sub(r"(?i)^(?:the|current|live|today(?:'s)?|check|in|for|at)\s+", "", raw_city).strip()
+        city = raw_city if (raw_city and raw_city.lower() not in ("today", "now", "here", "my", "current", "live")) else "London"
         try:
             r_wx = httpx.get(f"https://wttr.in/{quote_plus(city)}?format=j1", timeout=6.0, headers={"User-Agent": "ProjectTiara/1.0"})
             if r_wx.status_code == 200:
