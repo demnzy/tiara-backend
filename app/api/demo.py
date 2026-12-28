@@ -1148,7 +1148,11 @@ async def demo_chat_stream(body: DemoChatRequest, request: Request):
             act = decision["action"]
 
             if act == "respond":
-                final_reply = decision.get("reply") or ""
+                cand_reply = str(decision.get("reply") or "").strip()
+                if not cand_reply and step_num < 3:
+                    scratchpad.append("Reminder: emit a non-empty reply or call the appropriate tool to complete the user's goal.")
+                    continue
+                final_reply = cand_reply
                 break
 
             if act == "ask_user":
@@ -1216,7 +1220,12 @@ async def demo_chat_stream(body: DemoChatRequest, request: Request):
             if approval_cards:
                 final_reply = f"Queued {len(approval_cards)} action(s) for your approval (`{approval_cards[0]['short_code']}`). Review in Inbox or below."
             else:
-                final_reply = "\n".join(re.sub(r"^Step\s+\d+\s+.*?->\s*\[OBSERVATION\]\s*", "", s) for s in scratchpad[-2:]) or "Done."
+                obs_lines = [
+                    re.sub(r"^Step\s+\d+\s+.*?->\s*\[OBSERVATION\]\s*", "", s)
+                    for s in scratchpad[-3:]
+                    if "-> [OBSERVATION]" in s
+                ]
+                final_reply = "\n".join(obs_lines).strip() or "Got it — what message or action would you like me to take next?"
 
         det = audit_turn_deterministically(effective_goal, final_reply, called_tools)
         if det is not None:
