@@ -263,17 +263,23 @@ async def _send_demo_waha(phone_digits: str, text: str) -> tuple[bool, str]:
     headers = {"Content-Type": "application/json"}
     if settings.demo_waha_api_key:
         headers["X-Api-Key"] = settings.demo_waha_api_key
-    payload = {
-        "session": settings.demo_waha_session or "default",
-        "chatId": f"{phone_digits}@c.us",
-        "text": text,
-    }
+    session_name = (settings.demo_waha_session or "default").strip() or "default"
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
+            payload = {"session": session_name, "chatId": f"{phone_digits}@c.us", "text": text}
             r = await client.post(f"{base}/api/sendText", json=payload, headers=headers)
+            if r.status_code == 422:
+                # Auto-discover the active WORKING session name (e.g. `session_01maw...`)
+                sr = await client.get(f"{base}/api/sessions", headers=headers)
+                if sr.status_code == 200:
+                    sessions = sr.json() if isinstance(sr.json(), list) else []
+                    working = next((s.get("name") for s in sessions if str(s.get("status", "")).upper() == "WORKING"), None)
+                    if working and working != session_name:
+                        payload["session"] = working
+                        r = await client.post(f"{base}/api/sendText", json=payload, headers=headers)
             if r.status_code in (200, 201):
                 return True, f"Delivered to +{phone_digits} via WAHA."
-            return False, f"WAHA returned HTTP {r.status_code}."
+            return False, f"WAHA returned HTTP {r.status_code}: {r.text[:120]}"
     except Exception as exc:
         return False, f"WAHA delivery error: {exc}"
 
