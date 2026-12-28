@@ -328,11 +328,27 @@ _SANDBOX_CATALOG = """- tasks_calendar.list_tasks() [READ]: List pending tasks w
 - utils.date_info(target_date) [READ]: Exact live clock and days until target_date."""
 
 
+def _format_phone_pretty(chat_id: str) -> str:
+    digits = re.sub(r"\D+", "", (chat_id or "").split("@", 1)[0])
+    if len(digits) == 11 and digits.startswith("1"):
+        return f"+1 {digits[1:4]}-{digits[4:7]}-{digits[7:]}"
+    if digits:
+        return f"+{digits}"
+    return chat_id
+
+
 def _search_sandbox_contacts(state: dict[str, Any], query: str) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     q = (query or "").strip().lower()
     if q.endswith("@g.us"):
         return {"name": q, "chat_id": q, "is_group": True, "score": 1.0}, []
     dms = [c for c in state["contacts"] if not c["is_group"]]
+    # If the user enabled their own live WhatsApp in Diadems, include them as a searchable contact!
+    ch = state.get("channels") or {}
+    my_digits = _normalize_phone_digits(ch.get("whatsapp_number") or "")
+    if ch.get("whatsapp_enabled") and len(my_digits) >= 9:
+        my_cid = f"{my_digits}@c.us"
+        if not any(c["chat_id"] == my_cid for c in dms):
+            dms = [{"name": "Me (Live WhatsApp)", "chat_id": my_cid, "email": ch.get("email_address") or "", "is_group": False}, *dms]
     if not q:
         return None, [{**c, "score": 0.5} for c in dms]
     scored = []
@@ -1169,12 +1185,32 @@ async def demo_chat_stream(body: DemoChatRequest, request: Request):
                 dn, tn = ft.split(".", 1)
                 called_tools.append(ft)
                 yield f"data: {json.dumps({'type': 'tool_start', 'diadem': dn, 'tool': tn}, ensure_ascii=False)}\n\n"
-                obs, _, ap_card, tier_lbl = await _execute_sandbox_tool(state, policy, ft, ta)
+                obs, tool_meta, ap_card, tier_lbl = await _execute_sandbox_tool(state, policy, ft, ta)
                 scratchpad.append(f"Step {step_num} `{ft}`({json.dumps(ta, ensure_ascii=False)[:100]}) -> [OBSERVATION] {obs}")
                 yield f"data: {json.dumps({'type': 'trace', 'step': step_num, 'kind': 'observation', 'title': f'{ft}', 'detail': obs[:220], 'tier': tier_lbl}, ensure_ascii=False)}\n\n"
                 if ap_card is not None:
                     approval_cards.append(ap_card)
                     yield f"data: {json.dumps({'type': 'approval_card', 'approval': ap_card}, ensure_ascii=False)}\n\n"
+
+                # Deterministic 0ms short-circuit for ambiguous WhatsApp contact search (saves 30s+ CPU turn + clean formatting!)
+                if ft == "waha_whatsapp.search_contacts" and isinstance(tool_meta, dict) and tool_meta.get("candidates") and not tool_meta.get("exact"):
+                    cands = [c for c in tool_meta["candidates"] if c.get("score", 0) >= 0.35][:4] or tool_meta["candidates"][:3]
+                    opts = [f"{c['name']} ({_format_phone_pretty(c['chat_id'])})" for c in cands]
+                    q_txt = f"Multiple sandbox contacts match \"{ta.get('query', '')}\". Pick one below (or configure your own WhatsApp in Diadems):"
+                    state["pending_followup"] = {"goal": effective_goal, "question": q_txt, "scratchpad": scratchpad, "ts": time.monotonic()}
+                    followup_card = {
+                        "session_id": f"demo-fu-{secrets.token_hex(3)}",
+                        "question": q_txt,
+                        "options": opts,
+                        "focus_dimension": "Sandbox Contact Match",
+                        "round": 1,
+                    }
+                    final_reply = q_txt
+                    yield f"data: {json.dumps({'type': 'trace', 'step': step_num, 'kind': 'policy', 'title': 'Instant Contact Disambiguation', 'detail': ', '.join(opts), 'tier': 'INTERRUPT'}, ensure_ascii=False)}\n\n"
+                    yield f"data: {json.dumps({'type': 'followup_card', 'followup': followup_card}, ensure_ascii=False)}\n\n"
+                    break
+            if followup_card is not None:
+                break
 
         if not final_reply:
             if approval_cards:
