@@ -50,6 +50,12 @@ if [ -n "${EMAIL_USERNAME:-}" ]; then
   echo ""
 fi
 
+read -rp "Optional trained .gguf URL from your WhatsApp export (Enter for qwen3:8b): " CUSTOM_GGUF_URL </dev/tty || true
+MODEL_NAME="qwen3:8b"
+if [ -n "${CUSTOM_GGUF_URL:-}" ]; then
+  MODEL_NAME="tiara-custom"
+fi
+
 rand_hex() {
   if command -v openssl >/dev/null 2>&1; then
     openssl rand -hex 24
@@ -159,8 +165,15 @@ echo ""
 echo -e "${DIM}Starting your Tiara stack in ${INSTALL_DIR}…${RESET}"
 docker compose up -d
 
-echo -e "${DIM}Pulling local qwen3:8b model into Ollama (first run only)…${RESET}"
-docker compose exec -T ollama ollama pull qwen3:8b || true
+if [ -n "${CUSTOM_GGUF_URL:-}" ]; then
+  echo -e "${DIM}Downloading your custom trained .gguf and registering in Ollama…${RESET}"
+  curl -fsSL "$CUSTOM_GGUF_URL" -o "$INSTALL_DIR/custom.gguf"
+  docker compose cp "$INSTALL_DIR/custom.gguf" ollama:/tmp/custom.gguf
+  docker compose exec -T ollama sh -c 'printf "FROM /tmp/custom.gguf\nPARAMETER num_ctx 4096\n" > /tmp/Modelfile && ollama create tiara-custom -f /tmp/Modelfile'
+else
+  echo -e "${DIM}Pulling local qwen3:8b model into Ollama (first run only)…${RESET}"
+  docker compose exec -T ollama ollama pull qwen3:8b || true
+fi
 
 echo ""
 echo -e "${GREEN}${BOLD}✓ Your personal Tiara is live!${RESET}"
