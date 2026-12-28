@@ -82,7 +82,7 @@ def create_app(
             path = request.url.path
             if path in ("/", "/demo"):
                 return await serve_demo_ui()
-            if path == "/health" or path.startswith("/v1/demo/"):
+            if path in ("/health", "/install.sh", "/install.ps1") or path.startswith("/v1/demo/"):
                 return await call_next(request)
             # Serve compiled Flutter Web static assets (`main.dart.js`, `assets/*`, `canvaskit/*`, etc.)
             # while strictly blocking ALL private `/v1/*`, `/docs`, `/openapi.json` routes with 404!

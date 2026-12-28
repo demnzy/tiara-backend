@@ -68,33 +68,33 @@ def _new_sandbox_state() -> dict[str, Any]:
     return {
         "created_at": time.monotonic(),
         "contacts": [
-            {"name": "Pammy", "chat_id": "2348011112222@c.us", "email": "pammy@example.com", "is_group": False},
-            {"name": "Pami FUTMinna", "chat_id": "2348033334444@c.us", "email": "pami.fut@example.com", "is_group": False},
-            {"name": "Dr. Musa", "chat_id": "2348055556666@c.us", "email": "musa@futminna.edu.ng", "is_group": False},
-            {"name": "500L Mechatronics Group", "chat_id": "120363000999@g.us", "email": "", "is_group": True},
+            {"name": "Maya Chen", "chat_id": "14155550101@c.us", "email": "maya@acme.dev", "is_group": False},
+            {"name": "Maya Support", "chat_id": "14155550102@c.us", "email": "maya.ops@acme.dev", "is_group": False},
+            {"name": "Jordan Patel", "chat_id": "14155550103@c.us", "email": "jordan@acme.dev", "is_group": False},
+            {"name": "Product Launch Group", "chat_id": "120363000999@g.us", "email": "", "is_group": True},
         ],
         "emails": [
-            {"id": "101", "from": "Dr. Musa <musa@futminna.edu.ng>", "subject": "MEE501 Control Systems Lab due Friday 5pm", "snippet": "Please submit your Ziegler-Nichols PID tuning simulation report by Friday 5:00 PM WAT."},
-            {"id": "102", "from": "PyTorch Club Exec <pytorch@futminna.edu.ng>", "subject": "Saturday Workshop Venue Confirmed", "snippet": "Lecture Theatre 2 is booked for 220+ student members at 10:00 AM Saturday."},
-            {"id": "103", "from": "Zyrelyx Hackathon <team@zyrelyx.ai>", "subject": "Submission Deadline Reminder — Dec 31", "snippet": "Remember to include your live deployment URL, ARCHITECTURE.md, and 3-minute walkthrough."},
+            {"id": "101", "from": "Jordan Patel <jordan@acme.dev>", "subject": "Q1 Roadmap Deck due Friday 5pm", "snippet": "Can you share the final architecture slide before Friday 5:00 PM?"},
+            {"id": "102", "from": "Maya Chen <maya@acme.dev>", "subject": "Design Review moved to 4:00 PM", "snippet": "Booked Conference Room B for 4:00 PM tomorrow—let me know if that works."},
+            {"id": "103", "from": "Cloud Billing <alerts@cloud.example>", "subject": "Monthly Server Summary", "snippet": "Your self-hosted instance stayed flat-rate with $0 token overages this month."},
         ],
         "events": [
-            {"id": "ev1", "summary": "MEE501 Control Systems Lab", "start_display": f"{tmrw} · 10:00 AM - 12:00 PM WAT", "window": "morning"},
-            {"id": "ev2", "summary": "PyTorch Students Club Sync", "start_display": f"{tmrw} · 4:00 PM - 5:00 PM WAT", "window": "afternoon"},
-            {"id": "ev3", "summary": "FYP Supervisor Check-In", "start_display": f"{fri} · 11:00 AM - 12:00 PM WAT", "window": "morning"},
+            {"id": "ev1", "summary": "Product Design Review", "start_display": f"{tmrw} · 10:00 AM - 11:30 AM", "window": "morning"},
+            {"id": "ev2", "summary": "1:1 with Jordan", "start_display": f"{tmrw} · 4:00 PM - 4:30 PM", "window": "afternoon"},
+            {"id": "ev3", "summary": "Sprint Demo & Retrospective", "start_display": f"{fri} · 2:00 PM - 3:00 PM", "window": "afternoon"},
         ],
         "tasks": [
-            {"id": "t-101", "title": "Submit MEE501 PID Tuning Report", "notes": "Include root-locus plots", "priority": "high", "due_at": fri_dt.replace(hour=17, minute=0).isoformat(), "status": "pending", "subtasks": []},
-            {"id": "t-102", "title": "Record Zyrelyx 3-Min Demo Video", "notes": "Show parallel ReAct, Edit-to-DPO, Chrome Extension", "priority": "high", "due_at": tmrw_dt.replace(hour=18, minute=0).isoformat(), "status": "pending", "subtasks": []},
-            {"id": "t-103", "title": "Review Kalman Filter Notes", "notes": "", "priority": "medium", "due_at": None, "status": "pending", "subtasks": []},
+            {"id": "t-101", "title": "Finalize Q1 Architecture Slide", "notes": "Send to Jordan before 5pm", "priority": "high", "due_at": fri_dt.replace(hour=17, minute=0).isoformat(), "status": "pending", "subtasks": []},
+            {"id": "t-102", "title": "Book Flight to Austin", "notes": "Window seat, afternoon departure", "priority": "high", "due_at": tmrw_dt.replace(hour=18, minute=0).isoformat(), "status": "pending", "subtasks": []},
+            {"id": "t-103", "title": "Review Quarterly Budget", "notes": "", "priority": "medium", "due_at": None, "status": "pending", "subtasks": []},
         ],
         "notes": [
-            {"id": "n-201", "title": "Ziegler-Nichols PID Tuning", "tags": ["control", "mee501"], "markdown_body": "- Increase Kp until sustained oscillation (Ku, Tu)\n- Set Kp = 0.6*Ku, Ti = 0.5*Tu, Td = 0.125*Tu", "source_type": "text"},
-            {"id": "n-202", "title": "Project Tiara Architecture", "tags": ["tiara", "ai"], "markdown_body": "- 100% local Qwen3-8B fine-tune on 16GB CPU EC2\n- Parallel ReAct Agent Loop v2 + 3-Tier Policy + Reflexion", "source_type": "text"},
+            {"id": "n-201", "title": "Q1 Launch Checklist", "tags": ["launch", "ops"], "markdown_body": "- Lock release branch by Thursday\n- Send customer changelog draft to Maya for review", "source_type": "text"},
+            {"id": "n-202", "title": "Self-Hosting Stack Notes", "tags": ["tiara", "infra"], "markdown_body": "- 100% local 8B model via Ollama\n- Standardized Diadem + MCP protocol with 3-tier autonomy", "source_type": "text"},
         ],
         "facts": [
-            {"id": "f-1", "topic_key": "academic.cgpa", "category": "academic", "content": "First Class CGPA 4.96 / 5.00 across 138 credit units (35 A's, 1 B), ranked 3rd of 153.", "source": "owner_message", "previous_versions": []},
-            {"id": "f-2", "topic_key": "leadership.pytorch_club", "category": "leadership", "content": "Founding President of PyTorch Students Club at FUTMinna (220+ members).", "source": "owner_message", "previous_versions": []},
+            {"id": "f-1", "topic_key": "preferences.tone", "category": "preferences", "content": "Prefer concise, direct messages—no corporate fluff or long sign-offs.", "source": "owner_message", "previous_versions": []},
+            {"id": "f-2", "topic_key": "schedule.focus_hours", "category": "schedule", "content": "Keep weekday mornings (9:00 AM – 11:30 AM) protected for deep work whenever possible.", "source": "owner_message", "previous_versions": []},
         ],
         "approvals": [],
         "lessons": [
@@ -110,7 +110,7 @@ def _new_sandbox_state() -> dict[str, Any]:
                 "id": "les-2",
                 "trigger_pattern": "fuzzy contact name on WhatsApp send",
                 "failure_type": "missed_context",
-                "lesson_rule": "When given a fuzzy contact name like 'pamify', ALWAYS run search_contacts first and present ranked candidates before queueing send_personal_reply.",
+                "lesson_rule": "When given a fuzzy contact name like 'mayaa', ALWAYS run search_contacts first and present ranked candidates before queueing send_personal_reply.",
                 "times_applied": 2,
                 "times_reinforced": 1,
             },
@@ -118,9 +118,9 @@ def _new_sandbox_state() -> dict[str, Any]:
         "dpo_pairs": [
             {
                 "id": "dpo-1",
-                "prompt": "Draft a quick WhatsApp check-in to Dr. Musa",
-                "rejected": "Dear Dr. Musa, I hope this email finds you well. Best regards.",
-                "chosen": "Good afternoon sir, quick check-in on the MEE501 lab submission window for Friday.",
+                "prompt": "Draft a quick WhatsApp check-in to Jordan",
+                "rejected": "Dear Jordan, I hope this email finds you well. Best regards.",
+                "chosen": "Hey Jordan — quick check-in on the Q1 roadmap slide for Friday.",
             }
         ],
         "pending_followup": None,
@@ -580,6 +580,22 @@ def resolve_demo_static_file(path: str) -> Path | None:
     if candidate.is_file():
         return candidate
     return None
+
+
+@demo_router.get("/install.sh")
+async def serve_install_sh():
+    p = Path(__file__).resolve().parent.parent / "static" / "install.sh"
+    if not p.exists():
+        raise HTTPException(status_code=404, detail="Installer not found.")
+    return FileResponse(p, media_type="text/plain; charset=utf-8")
+
+
+@demo_router.get("/install.ps1")
+async def serve_install_ps1():
+    p = Path(__file__).resolve().parent.parent / "static" / "install.ps1"
+    if not p.exists():
+        raise HTTPException(status_code=404, detail="Installer not found.")
+    return FileResponse(p, media_type="text/plain; charset=utf-8")
 
 
 @demo_router.get("/demo")

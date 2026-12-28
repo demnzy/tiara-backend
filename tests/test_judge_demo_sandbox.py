@@ -164,8 +164,12 @@ def test_public_demo_domain_host_isolation_blocks_all_private_routes(tmp_path: P
         m_js = _re.search(r'src="(/assets/[^"]+\.js)"', r_root.text)
         assert m_js is not None
         assert client.get(m_js.group(1), headers=pub).status_code == 200
+        assert client.get("/install.sh", headers=pub).status_code == 200
+        assert client.get("/install.ps1", headers=pub).status_code == 200
         assert client.get("/health", headers=pub).status_code == 200
-        assert client.get("/v1/demo/state", headers=pub).status_code == 200
+        st_pub = client.get("/v1/demo/state", headers=pub)
+        assert st_pub.status_code == 200
+        assert "FUTMinna" not in st_pub.text and "4.96" not in st_pub.text and "MEE501" not in st_pub.text
 
         # ALL private endpoints MUST return 404 on the public domain
         for blocked in ("/v1/auth/login", "/v1/tasks", "/v1/notes", "/v1/chat/stream", "/v1/learning/stats", "/docs", "/openapi.json"):
