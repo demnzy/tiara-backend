@@ -312,6 +312,23 @@ def _send_demo_smtp_sync(to_addr: str, subject: str, body: str) -> tuple[bool, s
         return False, f"SMTP error: {exc}"
 
 
+_SANDBOX_SHORT_TO_FULL: dict[str, str] = {
+    "list_tasks": "tasks_calendar.list_tasks",
+    "create_task": "tasks_calendar.create_task",
+    "list_unread": "email.list_unread",
+    "send_email": "email.send_email",
+    "list_events": "google_calendar.list_events",
+    "create_event": "google_calendar.create_event",
+    "list_notes": "notetaker.list_notes",
+    "save_note": "notetaker.save_note",
+    "ingest_url_to_note": "notetaker.ingest_url_to_note",
+    "web_search": "sourcing.web_search",
+    "search_contacts": "waha_whatsapp.search_contacts",
+    "send_personal_reply": "waha_whatsapp.send_personal_reply",
+    "calculate": "utils.calculate",
+    "date_info": "utils.date_info",
+}
+
 _SANDBOX_CATALOG = """- tasks_calendar.list_tasks() [READ]: List pending tasks with IDs, priorities, and due dates.
 - tasks_calendar.create_task(title*, priority, due) [ACT]: Create a new task in the sandbox.
 - email.list_unread() [READ]: List unread inbox emails with senders and subjects.
@@ -1184,6 +1201,8 @@ async def demo_chat_stream(body: DemoChatRequest, request: Request):
             for call in batch[:4]:
                 ft = str(call.get("tool") or "").strip()
                 ta = call.get("args") if isinstance(call.get("args"), dict) else {}
+                if "." not in ft and ft in _SANDBOX_SHORT_TO_FULL:
+                    ft = _SANDBOX_SHORT_TO_FULL[ft]
                 if "." not in ft:
                     continue
                 dn, tn = ft.split(".", 1)
