@@ -315,16 +315,17 @@ def _send_demo_smtp_sync(to_addr: str, subject: str, body: str) -> tuple[bool, s
 _SANDBOX_CATALOG = """- tasks_calendar.list_tasks() [READ]: List pending tasks with IDs, priorities, and due dates.
 - tasks_calendar.create_task(title*, priority, due) [ACT]: Create a new task in the sandbox.
 - email.list_unread() [READ]: List unread inbox emails with senders and subjects.
-- google_calendar.list_events() [READ]: List upcoming Google Calendar events with titles and WAT times.
+- email.send_email(to*, subject*, body*) [APPROVAL]: Queue an approval-gated email draft in Inbox.
+- google_calendar.list_events() [READ]: List upcoming Google Calendar events with titles and times.
 - google_calendar.create_event(summary*, start_display*) [APPROVAL]: Queue a Google Calendar event for owner approval.
 - notetaker.list_notes() [READ]: List saved Vault notes.
 - notetaker.save_note(title*, body*, tags) [ACT]: Save a new Markdown note to Vault.
 - notetaker.ingest_url_to_note(url*, title) [ACT]: Fetch ANY live webpage URL, extract clean text, and save a structured brief to Vault.
 - sourcing.web_search(query*) [READ]: Live web search, real-time weather (wttr.in), and live FX exchange rates.
 - waha_whatsapp.search_contacts(query*) [READ]: Fuzzy-search 1-on-1 WhatsApp DM contacts (excludes @g.us groups).
-- waha_whatsapp.send_personal_reply(chat_id*, contact_name*, text*) [APPROVAL]: Queue an Escalation-First WhatsApp DM for approval (NEVER @g.us groups).
-- utils.calculate(expression*) [READ]: Exact deterministic Python AST math evaluator (CGPA, budgets, arithmetic).
-- utils.date_info(target_date) [READ]: Exact live Minna WAT clock and days until target_date."""
+- waha_whatsapp.send_personal_reply(chat_id*, contact_name*, text*) [APPROVAL]: Queue an Escalation-First WhatsApp DM for approval (NEVER @g.us groups). Accepts contact JID or phone number (+234...).
+- utils.calculate(expression*) [READ]: Exact deterministic Python AST math evaluator.
+- utils.date_info(target_date) [READ]: Exact live clock and days until target_date."""
 
 
 def _search_sandbox_contacts(state: dict[str, Any], query: str) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
@@ -378,6 +379,31 @@ async def _execute_sandbox_tool(
     if full_tool == "email.list_unread":
         obs = "; ".join(f"#{e['id']} from {e['from']}: {e['subject']} — {e['snippet']}" for e in state["emails"])
         return obs, {"status": "executed", "count": len(state["emails"])}, None, "AUTO_ACT"
+
+    if full_tool == "email.send_email":
+        to_addr = str(args.get("to") or args.get("recipient") or "").strip()
+        subj = str(args.get("subject") or "Quick note").strip()
+        body_txt = str(args.get("body") or args.get("text") or "").strip()
+        if not to_addr:
+            return "Missing recipient email address. Call ask_user to ask who to email.", {"status": "intercepted"}, None, "GUARD_INTERCEPT"
+        if not body_txt:
+            return f"Missing email body for {to_addr}. Call ask_user to ask what to write.", {"status": "intercepted"}, None, "GUARD_INTERCEPT"
+        code = secrets.token_hex(3).upper()
+        draft = f"To: {to_addr}\nSubject: {subj}\n\n{body_txt}"
+        card = {
+            "id": str(uuid.uuid4()),
+            "short_code": code,
+            "diadem_name": "email",
+            "tool_name": "send_email",
+            "draft_text": draft,
+            "args": {"to": to_addr, "subject": subj, "text": body_txt},
+            "risk_tier": "draft_approve",
+            "reason": "Outbound emails require owner approval under 3-Tier Policy.",
+            "confidence": 0.92,
+            "status": "pending",
+        }
+        state["approvals"].insert(0, card)
+        return f"QUEUED_FOR_APPROVAL (code={code}): {draft}", {"status": "queued_for_approval", "short_code": code}, card, "DRAFT_APPROVE"
 
     if full_tool == "google_calendar.list_events":
         obs = "; ".join(f"{e['summary']} ({e['start_display']})" for e in state["events"])
@@ -469,13 +495,19 @@ async def _execute_sandbox_tool(
         if cid.endswith("@g.us"):
             return "BLOCKED: WhatsApp group chats (@g.us) are strictly blocked by hard safety policy.", {"status": "blocked"}, None, "BLOCKED"
         if not cid.endswith(("@c.us", "@lid")):
-            exact, cands = _search_sandbox_contacts(state, cid)
-            if exact and not exact.get("is_group"):
-                cid = exact["chat_id"]
-                args["contact_name"] = exact["name"]
+            digits = _normalize_phone_digits(cid)
+            if len(digits) >= 9:
+                cid = f"{digits}@c.us"
+                if not args.get("contact_name"):
+                    args["contact_name"] = f"+{digits}"
             else:
-                c_str = "; ".join(f"{c['name']} ({c['chat_id']})" for c in cands)
-                return f"READ-BEFORE-WRITE INTERCEPT: '{cid}' is not a verified JID. Top fuzzy candidates: [{c_str}]. Call ask_user so the user can pick.", {"status": "intercepted"}, None, "GUARD_INTERCEPT"
+                exact, cands = _search_sandbox_contacts(state, cid)
+                if exact and not exact.get("is_group"):
+                    cid = exact["chat_id"]
+                    args["contact_name"] = exact["name"]
+                else:
+                    c_str = "; ".join(f"{c['name']} ({c['chat_id']})" for c in cands)
+                    return f"READ-BEFORE-WRITE INTERCEPT: '{cid}' is not a verified JID. Top fuzzy candidates: [{c_str}]. Call ask_user so the user can pick.", {"status": "intercepted"}, None, "GUARD_INTERCEPT"
         if not txt:
             return "Missing message text. Call ask_user to ask what the user wants to say.", {"status": "intercepted"}, None, "GUARD_INTERCEPT"
         decision = policy.evaluate(
@@ -516,7 +548,7 @@ async def _execute_sandbox_tool(
         now_wat = datetime.now(_WAT)
         now_str = now_wat.strftime("%A, %b %d, %Y · %I:%M %p WAT").replace(" 0", " ")
         target = str(args.get("target_date") or "").strip()
-        msg = f"Current time in Minna (WAT): **{now_str}**."
+        msg = f"Current time: **{now_str}**."
         if target:
             clean_t = re.sub(r"(\d+)(?:st|nd|rd|th)\b", r"\1", target, flags=re.IGNORECASE)
             for fmt in ("%Y %B %d", "%Y %b %d", "%Y-%m-%d"):
@@ -955,9 +987,9 @@ async def demo_chat_stream(body: DemoChatRequest, request: Request):
             return
 
         # 2. Ephemeral Chrome Extension / Ambient Surface Context Quarantine (Zero Permanent Memory Writes!)
-        if surface and (surface.get("selected_text") or surface.get("page_excerpt")):
+        if surface and (surface.get("selected_text") or surface.get("selection") or surface.get("page_excerpt")):
             yield f"data: {json.dumps({'type': 'trace', 'step': 0, 'kind': 'guard', 'title': 'Chrome Extension · Ephemeral Surface Quarantine', 'detail': 'Page context isolated to this turn only (0 permanent Fact writes).', 'tier': 'QUARANTINE'}, ensure_ascii=False)}\n\n"
-            excerpt = str(surface.get("selected_text") or surface.get("page_excerpt") or "")[:1400]
+            excerpt = str(surface.get("selected_text") or surface.get("selection") or surface.get("page_excerpt") or "")[:1400]
             sys_surf = (
                 "You are Tiara (Chrome Extension Side Panel). Draft a sharp, original 2-3 sentence reply or analysis "
                 "grounded ONLY in the ephemeral webpage excerpt below. NEVER copy the excerpt verbatim, and NEVER save it as a personal fact."
@@ -1073,9 +1105,18 @@ async def demo_chat_stream(body: DemoChatRequest, request: Request):
                 step_user += "\n\nScratchpad:\n" + "\n".join(scratchpad[-8:])
             step_user += f"\n\nStep {step_num}/4: Emit one JSON action."
 
+            # Preserve recent multi-turn conversation history so Tiara remembers prior turns
+            llm_msgs: list[dict[str, str]] = [{"role": "system", "content": sys_p}]
+            for h in history[-6:]:
+                r_h = str(h.get("role") or "").strip()
+                c_h = str(h.get("content") or "").strip()
+                if r_h in ("user", "assistant") and c_h:
+                    llm_msgs.append({"role": r_h, "content": c_h[:500]})
+            llm_msgs.append({"role": "user", "content": step_user})
+
             try:
                 raw = await llm.chat(
-                    messages=[{"role": "system", "content": sys_p}, {"role": "user", "content": step_user}],
+                    messages=llm_msgs,
                     role="agent",
                     temperature=0.15,
                     max_tokens=520,
